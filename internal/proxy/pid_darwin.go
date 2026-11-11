@@ -171,6 +171,8 @@ func procNameFromSysctl(pid int) string {
 				return "codex"
 			case strings.Contains(lowerPath, "/antigravity") || base == "agy":
 				return "agy"
+			case strings.Contains(lowerPath, "/.grok/") || base == "grok":
+				return "grok"
 			}
 			if base != "" && (base[0] < '0' || base[0] > '9') {
 				return base
@@ -218,6 +220,8 @@ func procNameFromPS(pid int) string {
 		return "codex"
 	case strings.Contains(lower, "/antigravity") || filepath.Base(lower) == "agy":
 		return "agy"
+	case strings.Contains(lower, "/.grok/") || filepath.Base(lower) == "grok":
+		return "grok"
 	}
 	base := filepath.Base(raw)
 	if !isVersionLikeProcName(base) {

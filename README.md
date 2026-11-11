@@ -24,7 +24,7 @@ agt up
 tail -f ~/.agt/fs/log
 # (or colorized in the terminal via `agt tail`, or 0ms XNU pipe via `cat ~/.agt/fs/log.pipe`)
 
-# 5. Route any terminal's agents (Claude Code, Codex, Gemini CLI, Python, Node, curl) through agt:
+# 5. Route any terminal's agents (Claude Code, Codex, Gemini CLI, Grok Build, Python, Node, curl) through agt:
 eval "$(agt env)"
 # Or toggle macOS system-wide HTTP/HTTPS proxy (protected by a crash-safe watchdog):
 agt proxy on
@@ -58,7 +58,7 @@ Requests change only when you ask, per agent through its `ctl` file:
 | `pause` / `resume` | Requests are held on your machine until you resume. Nothing in them changes |
 | `model <id>` | The model is swapped. Everything else in the body is preserved (tools, `cache_control`, metadata) |
 | `system <prompt>` | The system prompt / instructions are replaced |
-| `reveal-thinking on` | The provider is asked for readable reasoning the client didn't request: Anthropic `thinking.display: "summarized"`, Gemini `includeThoughts`, OpenAI/Codex `reasoning.summary: "auto"`. The client receives that reasoning too |
+| `reveal-thinking on` | The provider is asked for readable reasoning the client didn't request: Anthropic `thinking.display: "summarized"`, Gemini `includeThoughts`, OpenAI/Codex/Grok `reasoning.summary: "auto"`. The client receives that reasoning too |
 
 `agt up --reveal-thinking` turns `reveal-thinking` on for every new agent. Without it, `thinking` shows whatever reasoning the client already asks for. Many current models hide their reasoning unless asked, so `thinking` may stay empty while `io`, `trace` and token counts still fill in. Every changed request is recorded in the agent's `trace` as a `PATCH` line, and the agent's `status` file shows `reveal_thinking: on` while it applies.
 
@@ -87,12 +87,14 @@ Requests change only when you ask, per agent through its `ctl` file:
 │   │   └── refactor-auth-8f3a1c/
 │   ├── openai/                        # Also aliased via `by-provider/codex`
 │   │   └── fix-flaky-test-2d91b0/
-│   └── gemini/                        # Also aliased via `by-provider/google` and `by-provider/agy`
+│   ├── gemini/                        # Also aliased via `by-provider/google` and `by-provider/agy`
+│   └── grok/                          # Also aliased via `by-provider/xai`
 ├── by-pid/
 │   └── 48210/8f3a1c9e4b20 -> ../../by-id/8f3a1c9e4b20
 ├── claude1 -> by-id/8f3a1c9e4b20
 ├── codex1  -> by-id/2d91b04a91c1
 ├── agy1    -> by-id/6ea2142212a0
+├── grok1   -> by-id/c41d7e0b9f35
 └── latest  -> by-id/8f3a1c9e4b20
 ```
 
@@ -115,7 +117,7 @@ tail -f ~/.agt/fs/claude1/thinking
 ### 2. Pipe one agent's reasoning straight into a second agent
 ```bash
 # Spawn a headless reviewer agent purely with mkdir!
-# (Uses ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY or ~/.agt/auth.json)
+# (Uses ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / XAI_API_KEY or ~/.agt/auth.json)
 mkdir ~/.agt/fs/by-provider/codex/reviewer
 
 # Pipe Claude's live CoT stream straight into the Codex reviewer:

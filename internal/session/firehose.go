@@ -20,7 +20,7 @@ type FirehoseEvent struct {
 	SessionID string    `json:"session_id"`
 	Seq       uint64    `json:"seq"`
 	Label     string    `json:"label"`    // e.g. "claude1" or "claude/fix-auth"
-	Provider  string    `json:"provider"` // "claude", "openai", "gemini"
+	Provider  string    `json:"provider"` // "claude", "openai", "gemini", "grok"
 	Channel   string    `json:"channel"`  // "session", "user", "thinking", "tool", "io", "ctl", "error"
 	Text      string    `json:"text"`
 	IsUtility bool      `json:"is_utility,omitempty"`
@@ -283,7 +283,7 @@ func NewFirehose(pipesRoot string) (*Firehose, error) {
 	provUpdated := make(map[string]time.Time)
 	now := time.Now()
 
-	for _, p := range []string{providers.ProviderClaude, providers.ProviderOpenAI, providers.ProviderGemini} {
+	for _, p := range providers.All {
 		sp, pErr := NewStreamPipe(filepath.Join(fhDir, p+".fifo"), 0o440)
 		var lf *logFile
 		if pErr == nil {

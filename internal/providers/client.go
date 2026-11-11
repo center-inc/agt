@@ -21,6 +21,7 @@ type ClientConfig struct {
 	AnthropicBaseURL string
 	OpenAIBaseURL    string
 	GeminiBaseURL    string
+	GrokBaseURL      string
 	TLSConfig        *tls.Config // optional custom RootCAs for E2E mock servers
 }
 
@@ -38,6 +39,9 @@ func NewDirectClient(cfg ClientConfig) *DirectClient {
 	}
 	if cfg.GeminiBaseURL == "" {
 		cfg.GeminiBaseURL = envOrDefault("AGT_GEMINI_BASE_URL", "https://generativelanguage.googleapis.com")
+	}
+	if cfg.GrokBaseURL == "" {
+		cfg.GrokBaseURL = envOrDefault("AGT_GROK_BASE_URL", "https://api.x.ai")
 	}
 
 	tr := &http.Transport{
@@ -61,6 +65,8 @@ func DefaultModel(provider string) string {
 		return "gpt-5.6-sol"
 	case ProviderGemini:
 		return "gemini-pro-latest" // Google's alias for the newest Gemini Pro
+	case ProviderGrok:
+		return "grok-4.7"
 	default:
 		return "claude-opus-5-5"
 	}
@@ -100,6 +106,10 @@ func (c *DirectClient) resolveKey(provider string) (string, error) {
 		if k := os.Getenv("GOOGLE_API_KEY"); k != "" {
 			return k, nil
 		}
+	case ProviderGrok:
+		if k := os.Getenv("XAI_API_KEY"); k != "" {
+			return k, nil
+		}
 	}
 
 	if c.cfg.StateDir != "" {
@@ -118,6 +128,7 @@ func (c *DirectClient) resolveKey(provider string) (string, error) {
 		ProviderClaude: "ANTHROPIC_API_KEY",
 		ProviderOpenAI: "OPENAI_API_KEY",
 		ProviderGemini: "GEMINI_API_KEY",
+		ProviderGrok:   "XAI_API_KEY",
 	}[p]
 	return "", fmt.Errorf("missing %s (export it before running `agt up` or add %q to ~/.agt/auth.json)", envVar, p)
 }
@@ -149,6 +160,8 @@ func (c *DirectClient) StreamTurn(
 		return c.streamOpenAI(ctx, apiKey, model, systemPrompt, history, emit)
 	case ProviderGemini:
 		return c.streamGemini(ctx, apiKey, model, systemPrompt, history, emit)
+	case ProviderGrok:
+		return c.streamGrok(ctx, apiKey, model, systemPrompt, history, emit)
 	default:
 		err := fmt.Errorf("unsupported provider %q", provider)
 		emit(StreamEvent{Kind: EventError, Err: err.Error()})
@@ -383,4 +396,72 @@ func envOrDefault(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// streamGrok runs a turn against xAI's Responses API, which xAI recommends over
+// Chat Completions. Turns are stateless (store=false): the full history is sent.
+func (c *DirectClient) streamGrok(
+	ctx context.Context,
+	apiKey, model, systemPrompt string,
+	history []Message,
+	emit func(StreamEvent),
+) error {
+	var input []map[string]any
+	for _, m := range history {
+		var txt []string
+		for _, pt := range m.Parts {
+			if pt.Kind == PartText && pt.Text != "" {
+				txt = append(txt, pt.Text)
+			}
+		}
+		if len(txt) == 0 {
+			continue
+		}
+		role := m.Role
+		if role != "assistant" {
+			role = "user"
+		}
+		input = append(input, map[string]any{"role": role, "content": strings.Join(txt, "\n")})
+	}
+
+	payload := map[string]any{
+		"model":  model,
+		"stream": true,
+		"store":  false,
+		"input":  input,
+	}
+	if systemPrompt != "" {
+		payload["instructions"] = systemPrompt
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+
+	endpoint := strings.TrimRight(c.cfg.GrokBaseURL, "/") + "/v1/responses"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept-Encoding", "identity")
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		emit(StreamEvent{Kind: EventError, Err: err.Error()})
+		emit(StreamEvent{Kind: EventDone})
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		errBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		msg := fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errBytes)))
+		emit(StreamEvent{Kind: EventError, Err: msg})
+		emit(StreamEvent{Kind: EventDone})
+		return fmt.Errorf("%s", msg)
+	}
+
+	return ParseOpenAIStream("openai_responses", resp.Body, emit)
 }

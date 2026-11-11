@@ -40,6 +40,7 @@ type Config struct {
 	AnthropicBaseURL    string
 	OpenAIBaseURL       string
 	GeminiBaseURL       string
+	GrokBaseURL         string
 	UpstreamTLSConfig   *tls.Config
 	HostTargetOverrides map[string]string
 }
@@ -169,6 +170,7 @@ func New(cfg Config) (*Daemon, error) {
 		AnthropicBaseURL: cfg.AnthropicBaseURL,
 		OpenAIBaseURL:    cfg.OpenAIBaseURL,
 		GeminiBaseURL:    cfg.GeminiBaseURL,
+		GrokBaseURL:      cfg.GrokBaseURL,
 		TLSConfig:        cfg.UpstreamTLSConfig,
 	})
 
@@ -451,7 +453,7 @@ func (d *Daemon) handleTail(w http.ResponseWriter, r *http.Request) {
 	normProv := providers.NormalizeProvider(target)
 	slugID := ""
 	if target != "" && normProv == "" {
-		for _, p := range []string{providers.ProviderClaude, providers.ProviderOpenAI, providers.ProviderGemini} {
+		for _, p := range providers.All {
 			if s := d.manager.GetByProviderSlug(p, target); s != nil {
 				slugID = s.ID
 				break
