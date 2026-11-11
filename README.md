@@ -58,7 +58,7 @@ Requests change only when you ask, per agent through its `ctl` file:
 | `pause` / `resume` | Requests are held on your machine until you resume. Nothing in them changes |
 | `model <id>` | The model is swapped. Everything else in the body is preserved (tools, `cache_control`, metadata) |
 | `system <prompt>` | The system prompt / instructions are replaced |
-| `reveal-thinking on` | The provider is asked for readable reasoning the client didn't request: Anthropic `thinking.display: "summarized"`, Gemini `includeThoughts`, OpenAI/Codex `reasoning.summary: "auto"`. The client receives that reasoning too |
+| `reveal-thinking on` | The provider is asked for readable reasoning the client didn't request: Anthropic `thinking.display: "summarized"`, Gemini `includeThoughts`, OpenAI/Codex/Grok `reasoning.summary: "auto"`. The client receives that reasoning too |
 
 `agt up --reveal-thinking` turns `reveal-thinking` on for every new agent. Without it, `thinking` shows whatever reasoning the client already asks for. Many current models hide their reasoning unless asked, so `thinking` may stay empty while `io`, `trace` and token counts still fill in. Every changed request is recorded in the agent's `trace` as a `PATCH` line, and the agent's `status` file shows `reveal_thinking: on` while it applies.
 
