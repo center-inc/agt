@@ -12,9 +12,14 @@ const (
 	ProviderClaude = "claude"
 	ProviderOpenAI = "openai"
 	ProviderGemini = "gemini"
+	ProviderGrok   = "grok"
 )
 
-// NormalizeProvider maps aliases ("anthropic" -> "claude", "codex" -> "openai", "google" -> "gemini").
+// All lists the canonical provider names, in display order.
+var All = []string{ProviderClaude, ProviderOpenAI, ProviderGemini, ProviderGrok}
+
+// NormalizeProvider maps aliases ("anthropic" -> "claude", "codex" -> "openai",
+// "google" -> "gemini", "xai" -> "grok").
 func NormalizeProvider(name string) string {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "claude", "anthropic":
@@ -23,6 +28,8 @@ func NormalizeProvider(name string) string {
 		return ProviderOpenAI
 	case "gemini", "google", "agy", "antigravity":
 		return ProviderGemini
+	case "grok", "xai", "x.ai":
+		return ProviderGrok
 	default:
 		return ""
 	}
@@ -117,10 +124,23 @@ func DetectEndpoint(host, path string) (provider, endpointKind string) {
 	if idx := strings.IndexByte(h, ':'); idx >= 0 {
 		h = h[:idx]
 	}
+	// xAI: api.x.ai with an API key, cli-chat-proxy.grok.com for Grok Build's
+	// subscription login. Both speak OpenAI's wire formats (and Anthropic's Messages).
+	if hostIs(h, "x.ai") || hostIs(h, "grok.com") {
+		switch {
+		case strings.HasSuffix(path, "/responses"):
+			return ProviderGrok, "openai_responses"
+		case strings.HasSuffix(path, "/chat/completions"):
+			return ProviderGrok, "openai_chat"
+		case strings.HasSuffix(path, "/v1/messages"):
+			return ProviderGrok, "anthropic_messages"
+		}
+		return "", ""
+	}
 	switch {
 	case strings.Contains(h, "anthropic.com") && strings.HasSuffix(path, "/v1/messages"):
 		return ProviderClaude, "anthropic_messages"
-	case (strings.Contains(h, "openai.com") || strings.Contains(h, "openrouter.ai") || strings.Contains(h, "groq.com") || strings.Contains(h, "x.ai") || strings.Contains(h, "fireworks.ai")) && strings.HasSuffix(path, "/chat/completions"):
+	case (strings.Contains(h, "openai.com") || strings.Contains(h, "openrouter.ai") || strings.Contains(h, "groq.com") || strings.Contains(h, "fireworks.ai")) && strings.HasSuffix(path, "/chat/completions"):
 		return ProviderOpenAI, "openai_chat"
 	case (strings.Contains(h, "openai.com") || strings.Contains(h, "chatgpt.com")) && strings.HasSuffix(path, "/responses"):
 		return ProviderOpenAI, "openai_responses"
@@ -141,6 +161,11 @@ func DetectEndpoint(host, path string) (provider, endpointKind string) {
 		return ProviderGemini, "gemini"
 	}
 	return "", ""
+}
+
+// hostIs reports whether h is domain or a subdomain of it.
+func hostIs(h, domain string) bool {
+	return h == domain || strings.HasSuffix(h, "."+domain)
 }
 
 var sensitiveQueryKeys = map[string]bool{

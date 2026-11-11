@@ -64,6 +64,7 @@ var providerSymlinks = map[string]string{
 	"codex":     providers.ProviderOpenAI,
 	"google":    providers.ProviderGemini,
 	"agy":       providers.ProviderGemini,
+	"xai":       providers.ProviderGrok,
 }
 
 // AgentsFS implements billy.Filesystem + billy.Change + billy.Capable over live session.Manager state.
@@ -609,7 +610,7 @@ func (fs *AgentsFS) ReadDir(dirPath string) ([]os.FileInfo, error) {
 
 	case "by-provider":
 		if len(parts) == 1 {
-			names := []string{"agy", "anthropic", "claude", "codex", "gemini", "google", "openai"}
+			names := []string{"agy", "anthropic", "claude", "codex", "gemini", "google", "grok", "openai", "xai"}
 			out := make([]os.FileInfo, 0, len(names))
 			for _, name := range names {
 				if sub, sErr := fs.resolve([]string{"by-provider", name}); sErr == nil {
@@ -1019,6 +1020,8 @@ var provCodeToName = map[byte]string{
 	5: "codex",
 	6: "google",
 	7: "agy",
+	8: "grok",
+	9: "xai",
 }
 
 var provNameToCode = map[string]byte{
@@ -1029,6 +1032,8 @@ var provNameToCode = map[string]byte{
 	"codex":     5,
 	"google":    6,
 	"agy":       7,
+	"grok":      8,
+	"xai":       9,
 }
 
 type StatelessNFSHandler struct {

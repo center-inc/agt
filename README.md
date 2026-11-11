@@ -24,7 +24,7 @@ agt up
 tail -f ~/.agt/fs/log
 # (or colorized in the terminal via `agt tail`, or 0ms XNU pipe via `cat ~/.agt/fs/log.pipe`)
 
-# 5. Route any terminal's agents (Claude Code, Codex, Gemini CLI, Python, Node, curl) through agt:
+# 5. Route any terminal's agents (Claude Code, Codex, Gemini CLI, Grok Build, Python, Node, curl) through agt:
 eval "$(agt env)"
 # Or toggle macOS system-wide HTTP/HTTPS proxy (protected by a crash-safe watchdog):
 agt proxy on
@@ -87,12 +87,14 @@ Requests change only when you ask, per agent through its `ctl` file:
 │   │   └── refactor-auth-8f3a1c/
 │   ├── openai/                        # Also aliased via `by-provider/codex`
 │   │   └── fix-flaky-test-2d91b0/
-│   └── gemini/                        # Also aliased via `by-provider/google` and `by-provider/agy`
+│   ├── gemini/                        # Also aliased via `by-provider/google` and `by-provider/agy`
+│   └── grok/                          # Also aliased via `by-provider/xai`
 ├── by-pid/
 │   └── 48210/8f3a1c9e4b20 -> ../../by-id/8f3a1c9e4b20
 ├── claude1 -> by-id/8f3a1c9e4b20
 ├── codex1  -> by-id/2d91b04a91c1
 ├── agy1    -> by-id/6ea2142212a0
+├── grok1   -> by-id/c41d7e0b9f35
 └── latest  -> by-id/8f3a1c9e4b20
 ```
 
@@ -115,7 +117,7 @@ tail -f ~/.agt/fs/claude1/thinking
 ### 2. Pipe one agent's reasoning straight into a second agent
 ```bash
 # Spawn a headless reviewer agent purely with mkdir!
-# (Uses ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY or ~/.agt/auth.json)
+# (Uses ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / XAI_API_KEY or ~/.agt/auth.json)
 mkdir ~/.agt/fs/by-provider/codex/reviewer
 
 # Pipe Claude's live CoT stream straight into the Codex reviewer:

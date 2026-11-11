@@ -357,3 +357,84 @@ func TestMITMForwardsRequestsUntouchedByDefault(t *testing.T) {
 		t.Fatalf("reveal-thinking on should patch the body, got %s", second.body)
 	}
 }
+
+// Grok Build signed in with a subscription talks the Responses API to
+// cli-chat-proxy.grok.com; it must land under by-provider/grok as grok1.
+func TestMITMGrokBuildResponses(t *testing.T) {
+	auth, err := ca.LoadOrCreate(t.TempDir())
+	if err != nil {
+		t.Fatalf("LoadOrCreate CA: %v", err)
+	}
+	mgr, err := session.NewManager(t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	mockGrok := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, ev := range []string{
+			`{"type":"response.created","response":{"id":"resp_g1","model":"grok-4.7"}}`,
+			`{"type":"response.reasoning_summary_text.delta","delta":"Weighing options."}`,
+			`{"type":"response.output_text.delta","delta":"Use a map."}`,
+			`{"type":"response.completed","response":{"id":"resp_g1","usage":{"input_tokens":30,"output_tokens":4}}}`,
+		} {
+			_, _ = io.WriteString(w, "data: "+ev+"\n\n")
+		}
+	}))
+	defer mockGrok.Close()
+
+	srv, err := NewServer(Config{
+		ListenAddr:        "127.0.0.1:0",
+		Authority:         auth,
+		Manager:           mgr,
+		UpstreamTLSConfig: newUpstreamTLS(mockGrok.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs),
+		HostTargetOverrides: map[string]string{
+			"cli-chat-proxy.grok.com:443": strings.TrimPrefix(mockGrok.URL, "https://"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer srv.Close()
+
+	proxyURL, _ := url.Parse("http://" + srv.Addr())
+	client := &http.Client{Transport: &http.Transport{
+		Proxy:           http.ProxyURL(proxyURL),
+		TLSClientConfig: &tls.Config{RootCAs: auth.CertPool()},
+	}}
+	body := `{"model":"grok-4.7","stream":true,"store":false,"instructions":"You are Grok Build.","input":[{"role":"user","content":"Which data structure for lookups?"}]}`
+	resp, err := client.Post("https://cli-chat-proxy.grok.com/v1/responses", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("POST: %v", err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	s := mgr.GetByTopAlias("grok1")
+	if s == nil {
+		t.Fatalf("expected a grok1 session")
+	}
+	if s.Provider != "grok" {
+		t.Fatalf("provider = %q; want grok", s.Provider)
+	}
+	if got := len(mgr.ListByProvider("xai")); got != 1 {
+		t.Fatalf("ListByProvider(xai) = %d sessions; want 1", got)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		out := strings.TrimSpace(string(s.ReadSnapshot(session.SlotIO)))
+		th := strings.TrimSpace(string(s.ReadSnapshot(session.SlotThinking)))
+		if out == "Use a map." && th == "Weighing options." {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("io=%q thinking=%q", out, th)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}

@@ -186,6 +186,8 @@ func providerColor(p string) string {
 		return "\033[38;5;42m"
 	case "gemini":
 		return "\033[38;5;75m"
+	case "grok":
+		return "\033[38;5;252m"
 	}
 	return ""
 }

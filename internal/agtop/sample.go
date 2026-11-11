@@ -95,7 +95,7 @@ const (
 	logBacklog     = 256 << 10
 )
 
-var providerDirs = []string{"claude", "openai", "gemini"}
+var providerDirs = []string{"claude", "openai", "gemini", "grok"}
 
 // ParseStatus parses the key-value `status` file of a session.
 func ParseStatus(data []byte) Agent {

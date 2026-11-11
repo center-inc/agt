@@ -31,6 +31,7 @@ var defaultMITMHosts = []string{
 	"openrouter.ai",
 	"api.groq.com",
 	"api.x.ai",
+	"cli-chat-proxy.grok.com", // Grok Build signed in with a Grok subscription
 	"api.fireworks.ai",
 }
 
@@ -471,6 +472,10 @@ func (s *Server) forwardHTTP(w http.ResponseWriter, r *http.Request, defaultSche
 		parsedReq, err = providers.ParseOpenAIRequest(endpointKind, reqBody, sessHeader)
 	case "gemini":
 		parsedReq, err = providers.ParseGeminiRequest(r.URL.Path, reqBody, sessHeader)
+	}
+	if err == nil && parsedReq != nil {
+		// Parsers are per wire format; the host decides the provider (Grok speaks OpenAI's format).
+		parsedReq.Provider = provider
 	}
 	if err != nil || parsedReq == nil {
 		// Unparseable payload: proxy transparently without breaking the caller!

@@ -93,7 +93,7 @@ Usage:
   agt env [--fish] [--unset]
   agt ca [path | bundle | trust]
   agt proxy [on | off | status]
-  agt spawn <claude|openai|gemini> <name> [--model <id>] [--system <prompt>]
+  agt spawn <claude|openai|gemini|grok> <name> [--model <id>] [--system <prompt>]
   agt kill <agent>...        (ID, alias like claude1, name, or ~/.agt/fs/<agent> path)
   agt version [--json]
 
@@ -449,7 +449,7 @@ func cmdProxy(args []string) error {
 
 func cmdSpawn(args []string) error {
 	if len(args) < 2 {
-		return fmt.Errorf("usage: agt spawn <claude|openai|gemini> <name> [--model <id>] [--system <prompt>]")
+		return fmt.Errorf("usage: agt spawn <claude|openai|gemini|grok> <name> [--model <id>] [--system <prompt>]")
 	}
 	provider := args[0]
 	name := args[1]
@@ -678,6 +678,7 @@ var agentPalette = []string{
 	"\033[38;5;208m", // warm orange (claude)
 	"\033[38;5;42m",  // emerald green (openai/codex)
 	"\033[38;5;75m",  // sky blue (gemini)
+	"\033[38;5;252m", // silver (grok)
 	"\033[38;5;214m", // gold
 	"\033[38;5;177m", // orchid
 	"\033[38;5;81m",  // cyan-blue
@@ -700,6 +701,10 @@ func formatColorFirehoseEvent(ev session.FirehoseEvent) string {
 	case "gemini":
 		if ev.Seq <= 3 {
 			agentColor = agentPalette[2]
+		}
+	case "grok":
+		if ev.Seq <= 4 {
+			agentColor = agentPalette[3]
 		}
 	}
 

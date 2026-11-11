@@ -362,12 +362,15 @@ func NewManager(pipesRoot string, runner TurnRunner) (*Manager, error) {
 		firehose:       fh,
 		byID:           make(map[string]*Session),
 		bySeq:          make(map[uint64]*Session),
-		byProviderSlug: map[string]map[string]*Session{providers.ProviderClaude: {}, providers.ProviderOpenAI: {}, providers.ProviderGemini: {}},
+		byProviderSlug: make(map[string]map[string]*Session, len(providers.All)),
 		byTopAlias:     make(map[string]*Session),
 		byHint:         make(map[string]*Session),
 		byPrefixHash:   make(map[string]*Session),
 		byResponseID:   make(map[string]*Session),
 		providerCounts: make(map[string]int),
+	}
+	for _, p := range providers.All {
+		m.byProviderSlug[p] = make(map[string]*Session)
 	}
 	go m.reapLoop()
 	return m, nil
@@ -416,7 +419,7 @@ func (m *Manager) Close() {
 func (m *Manager) Spawn(provider, name, model, systemPrompt string) (*Session, error) {
 	p := providers.NormalizeProvider(provider)
 	if p == "" {
-		return nil, fmt.Errorf("unknown provider %q (expected claude, openai, or gemini)", provider)
+		return nil, fmt.Errorf("unknown provider %q (expected claude, openai, gemini, or grok)", provider)
 	}
 	cleanName := sanitizeSlug(name, "")
 	if cleanName == "" || isReservedTopName(cleanName) {
@@ -627,6 +630,8 @@ func (m *Manager) assignProviderTopAliasesLocked(sess *Session, endpointKind str
 		} else {
 			candidates = []string{fmt.Sprintf("gemini%d", n)}
 		}
+	case providers.ProviderGrok:
+		candidates = []string{fmt.Sprintf("grok%d", n)}
 	}
 
 	for _, alias := range candidates {
