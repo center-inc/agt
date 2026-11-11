@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -247,15 +246,114 @@ func TestMITMHTTP2AndPassthroughAndCtlPauseModel(t *testing.T) {
 		t.Fatalf("unexpected passthrough body %q", string(passBody))
 	}
 
-	// 4. Verify LoopGuardHeader returns 508 Loop Detected!
-	loopReq, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("http://%s/healthz", srv.Addr()), nil)
-	loopReq.Header.Set(LoopGuardHeader, "any-token")
-	loopResp, err := http.DefaultClient.Do(loopReq)
+	// 4. An upstream address that leads back to this proxy is refused with 508,
+	// without agt having to send any marker header upstream.
+	srv.cfg.HostTargetOverrides["loop.test:80"] = srv.Addr()
+	loopClient := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+	loopResp, err := loopClient.Get("http://loop.test/healthz")
 	if err != nil {
-		t.Fatalf("loop guard req: %v", err)
+		t.Fatalf("loop req: %v", err)
 	}
 	loopResp.Body.Close()
 	if loopResp.StatusCode != http.StatusLoopDetected {
 		t.Fatalf("expected 508 Loop Detected, got %d", loopResp.StatusCode)
+	}
+}
+
+// With no ctl changes, an intercepted request reaches the provider exactly as
+// the client sent it: same body bytes, no X-Agt-* headers, and the client's
+// Accept-Encoding minus only the codings agt can't decode.
+func TestMITMForwardsRequestsUntouchedByDefault(t *testing.T) {
+	auth, err := ca.LoadOrCreate(t.TempDir())
+	if err != nil {
+		t.Fatalf("LoadOrCreate CA: %v", err)
+	}
+	mgr, err := session.NewManager(t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	type seen struct {
+		body []byte
+		hdr  http.Header
+	}
+	got := make(chan seen, 4)
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		got <- seen{b, r.Header.Clone()}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, `event: message_start`+"\n"+`data: {"type":"message_start","message":{"id":"msg_1","model":"claude-opus-5-5","usage":{"input_tokens":3}}}`+"\n\n")
+		_, _ = io.WriteString(w, `event: message_stop`+"\n"+`data: {"type":"message_stop"}`+"\n\n")
+	}))
+	defer upstream.Close()
+
+	srv, err := NewServer(Config{
+		ListenAddr:          "127.0.0.1:0",
+		Authority:           auth,
+		Manager:             mgr,
+		UpstreamTLSConfig:   newUpstreamTLS(upstream.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs),
+		HostTargetOverrides: map[string]string{"api.anthropic.com:443": strings.TrimPrefix(upstream.URL, "https://")},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer srv.Close()
+
+	proxyURL, _ := url.Parse("http://" + srv.Addr())
+	client := &http.Client{Transport: &http.Transport{
+		Proxy:              http.ProxyURL(proxyURL),
+		TLSClientConfig:    &tls.Config{RootCAs: auth.CertPool()},
+		DisableCompression: true,
+	}}
+	// Odd spacing and key order on purpose: a re-encode would normalize them.
+	body := `{"stream":true, "model":"claude-opus-5-5","thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"hi"}]}`
+	send := func() seen {
+		req, _ := http.NewRequest(http.MethodPost, "https://api.anthropic.com/v1/messages", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept-Encoding", "gzip, br, zstd")
+		req.Header.Set("X-Agt-Session", "my-session")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("POST: %v", err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return <-got
+	}
+
+	first := send()
+	if string(first.body) != body {
+		t.Fatalf("body changed in transit:\n got %s\nwant %s", first.body, body)
+	}
+	if v := first.hdr.Get("X-Agt-Session"); v != "" {
+		t.Fatalf("X-Agt-Session leaked upstream: %q", v)
+	}
+	for k := range first.hdr {
+		if strings.HasPrefix(k, "X-Agt-") {
+			t.Fatalf("agt header %s leaked upstream", k)
+		}
+	}
+	if ae := first.hdr.Get("Accept-Encoding"); ae != "gzip" {
+		t.Fatalf("Accept-Encoding upstream = %q; want gzip", ae)
+	}
+
+	// Opting in changes the next request, and only then.
+	s := mgr.GetByTopAlias("claude1")
+	if s == nil {
+		t.Fatalf("expected claude1")
+	}
+	if err := s.ExecCtl("reveal-thinking on"); err != nil {
+		t.Fatalf("ExecCtl: %v", err)
+	}
+	if !strings.Contains(string(s.ReadSnapshot(session.SlotStatus)), "reveal_thinking: on") {
+		t.Fatalf("status should show reveal_thinking: on")
+	}
+	second := send()
+	if !strings.Contains(string(second.body), `"display":"summarized"`) {
+		t.Fatalf("reveal-thinking on should patch the body, got %s", second.body)
 	}
 }

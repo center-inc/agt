@@ -44,6 +44,24 @@ Requires macOS and Go 1.26+ to build. `agt version` shows the CLI and running da
 - **Everything is local.** The proxy and the NFS server listen on `127.0.0.1` only, and the mount sits inside `~/.agt` (mode `0700`). Other local accounts on the same Mac could still connect to those loopback ports, so don't run `agtd` on a shared multi-user machine. Captured conversations live in the daemon's memory, and the `log` files are kept on disk under `~/.agt/run/pipes/_firehose/` (mode `0600`) for the length of the daemon run; both are deleted by `agt down`.
 - **Secrets are not written out.** Authorization headers and API-key query parameters are redacted before anything reaches `trace` or the logs.
 
+### What agt changes on the wire
+
+By default, nothing. agt reads traffic as it passes and forwards each request exactly as the client sent it. The body bytes are untouched. Two header details:
+
+- `X-Agt-*` headers, which a client can set as hints for agt, are removed before the request leaves your machine.
+- Brotli and zstd are dropped from `Accept-Encoding`, so the provider replies with gzip or no compression, which agt can read.
+
+Requests change only when you ask, per agent through its `ctl` file:
+
+| You write to `ctl` | What changes on that agent's next requests |
+| --- | --- |
+| `pause` / `resume` | Requests are held on your machine until you resume. Nothing in them changes |
+| `model <id>` | The model is swapped. Everything else in the body is preserved (tools, `cache_control`, metadata) |
+| `system <prompt>` | The system prompt / instructions are replaced |
+| `reveal-thinking on` | The provider is asked for readable reasoning the client didn't request: Anthropic `thinking.display: "summarized"`, Gemini `includeThoughts`, OpenAI/Codex `reasoning.summary: "auto"`. The client receives that reasoning too |
+
+`agt up --reveal-thinking` turns `reveal-thinking` on for every new agent. Without it, `thinking` shows whatever reasoning the client already asks for. Many current models hide their reasoning unless asked, so `thinking` may stay empty while `io`, `trace` and token counts still fill in. Every changed request is recorded in the agent's `trace` as a `PATCH` line, and the agent's `status` file shows `reveal_thinking: on` while it applies.
+
 ---
 
 ## Filesystem Layout
@@ -54,7 +72,7 @@ Requires macOS and Go 1.26+ to build. `agt version` shows the CLI and running da
 ├── log.pipe                           # lrwxr-xr-x -> real XNU FIFO (0440, 0ms continuous firehose stream)
 ├── by-id/
 │   └── 8f3a1c9e4b20/                  # Canonical agent session directory
-│       ├── ctl                        # -rw-------  Plan 9 control plane (pause, resume, cancel, model, system, clear)
+│       ├── ctl                        # -rw-------  Plan 9 control plane (pause, resume, cancel, model, system, reveal-thinking, clear)
 │       ├── io                         # -rw-r-----  Read assistant replies; write prompt to run a turn
 │       ├── io.pipe                    # lrwxr-xr-x -> real XNU FIFO (0440, blocks per turn, emits clean EOF)
 │       ├── in.pipe                    # lrwxr-xr-x -> real XNU FIFO (0600, reads piped input until EOF -> 1 turn)
@@ -84,6 +102,9 @@ Requires macOS and Go 1.26+ to build. `agt version` shows the CLI and running da
 
 ### 1. Tee a live agent's Chain-of-Thought
 ```bash
+# If the client doesn't ask for readable reasoning, opt in first (see "What agt changes on the wire"):
+echo "reveal-thinking on" > ~/.agt/fs/claude1/ctl
+
 # Stream the current/next turn's reasoning tokens to stdout + file and exit cleanly at turn EOF:
 tee -a thinking.log < ~/.agt/fs/claude1/thinking.pipe
 

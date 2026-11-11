@@ -34,6 +34,7 @@ type Config struct {
 	MountPoint          string
 	ListenAddr          string
 	ExtraMITMHosts      []string
+	RevealThinking      bool // new agents start with reveal-thinking on (requests are patched)
 	EnableSystemProxy   bool
 	RejectSelfPID       bool
 	AnthropicBaseURL    string
@@ -177,6 +178,7 @@ func New(cfg Config) (*Daemon, error) {
 	}
 
 	mgr.SetProcessAncestry(proxy.ProcessAncestors)
+	mgr.SetRevealThinkingDefault(cfg.RevealThinking)
 
 	pSrv, err := proxy.NewServer(proxy.Config{
 		ListenAddr:          cfg.ListenAddr,

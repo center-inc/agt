@@ -84,7 +84,7 @@ func printUsage() {
 	fmt.Print(`agt — agents as files: a synthetic filesystem & LLM wire proxy for macOS
 
 Usage:
-  agt up [--foreground] [--mount ~/.agt/fs] [--listen 127.0.0.1:8899] [--system-proxy]
+  agt up [--foreground] [--mount ~/.agt/fs] [--listen 127.0.0.1:8899] [--system-proxy] [--reveal-thinking]
   agt down
   agt status [--json]
   agt ls [--json]
@@ -140,6 +140,7 @@ func cmdUp(args []string) error {
 	listenAddr := fs.String("listen", "127.0.0.1:8899", "local MITM proxy listen address")
 	stateDir := fs.String("state-dir", daemon.DefaultStateDir(), "state directory")
 	sysProxy := fs.Bool("system-proxy", false, "configure macOS system HTTP/HTTPS proxy while running")
+	revealThinking := fs.Bool("reveal-thinking", false, "patch requests so providers send readable reasoning the client didn't ask for (off: forward requests untouched)")
 	var extraHosts multiFlag
 	fs.Var(&extraHosts, "mitm-host", "additional hostname to TLS-intercept (repeatable)")
 	if err := fs.Parse(args); err != nil {
@@ -163,6 +164,9 @@ func cmdUp(args []string) error {
 	}
 	if *sysProxy {
 		daemonArgs = append(daemonArgs, "--system-proxy")
+	}
+	if *revealThinking {
+		daemonArgs = append(daemonArgs, "--reveal-thinking")
 	}
 	for _, h := range extraHosts {
 		daemonArgs = append(daemonArgs, "--mitm-host", h)

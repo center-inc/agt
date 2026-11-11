@@ -52,25 +52,26 @@ type TurnRunner interface {
 
 // SessionInfo is a serializable snapshot of a session for CLI status/ls and VFS views.
 type SessionInfo struct {
-	Seq           uint64    `json:"seq"`
-	ID            string    `json:"id"`
-	Provider      string    `json:"provider"`
-	Slug          string    `json:"slug"`
-	TopAliases    []string  `json:"top_aliases,omitempty"`
-	Source        string    `json:"source"` // "mitm" or "spawned"
-	ParentID      string    `json:"parent_id,omitempty"`
-	State         string    `json:"state"` // "idle", "streaming", "paused", "cancelled", "error"
-	Model         string    `json:"model"`
-	ModelOverride string    `json:"model_override,omitempty"`
-	PID           int       `json:"pid,omitempty"`
-	Process       string    `json:"process,omitempty"`
-	Turns         int       `json:"turns"`
-	InputTokens   int       `json:"input_tokens"`
-	OutputTokens  int       `json:"output_tokens"`
-	IsUtility     bool      `json:"is_utility,omitempty"`
-	CreatedAt     time.Time `json:"created_at"`
-	UpdatedAt     time.Time `json:"updated_at"`
-	LastError     string    `json:"last_error,omitempty"`
+	Seq            uint64    `json:"seq"`
+	ID             string    `json:"id"`
+	Provider       string    `json:"provider"`
+	Slug           string    `json:"slug"`
+	TopAliases     []string  `json:"top_aliases,omitempty"`
+	Source         string    `json:"source"` // "mitm" or "spawned"
+	ParentID       string    `json:"parent_id,omitempty"`
+	State          string    `json:"state"` // "idle", "streaming", "paused", "cancelled", "error"
+	Model          string    `json:"model"`
+	ModelOverride  string    `json:"model_override,omitempty"`
+	RevealThinking bool      `json:"reveal_thinking,omitempty"`
+	PID            int       `json:"pid,omitempty"`
+	Process        string    `json:"process,omitempty"`
+	Turns          int       `json:"turns"`
+	InputTokens    int       `json:"input_tokens"`
+	OutputTokens   int       `json:"output_tokens"`
+	IsUtility      bool      `json:"is_utility,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
+	LastError      string    `json:"last_error,omitempty"`
 }
 
 // Session represents a single live AI agent conversation exposed under agt.
@@ -103,6 +104,7 @@ type Session struct {
 	modelOverride  string
 	systemPrompt   string
 	systemOverride string
+	revealThinking bool // opt-in: ask providers for reasoning the client didn't request
 	pid            int
 	procName       string
 	sessionHint    string
@@ -141,11 +143,12 @@ type Session struct {
 
 // Manager coordinates all intercepted and spawned agent sessions, Stitching indices, and XNU FIFOs.
 type Manager struct {
-	reapStop  chan struct{}
-	reapOnce  sync.Once
-	pipesRoot string
-	runner    TurnRunner
-	firehose  *Firehose
+	revealThinkingDefault atomic.Bool
+	reapStop              chan struct{}
+	reapOnce              sync.Once
+	pipesRoot             string
+	runner                TurnRunner
+	firehose              *Firehose
 
 	seqGen          atomic.Uint64
 	activeStreaming atomic.Int64
@@ -682,23 +685,24 @@ func (m *Manager) newSession(
 
 	now := time.Now()
 	s := &Session{
-		mgr:          m,
-		Seq:          m.seqGen.Add(1),
-		ID:           id,
-		Provider:     provider,
-		Source:       source,
-		IsUtility:    isUtility,
-		CreatedAt:    now,
-		thinkingPipe: thinkPipe,
-		ioPipe:       ioPipe,
-		slug:         slug,
-		state:        "idle",
-		pauseCh:      make(chan struct{}),
-		model:        model,
-		systemPrompt: systemPrompt,
-		pid:          pid,
-		procName:     procName,
-		updatedAt:    now,
+		mgr:            m,
+		Seq:            m.seqGen.Add(1),
+		ID:             id,
+		Provider:       provider,
+		Source:         source,
+		IsUtility:      isUtility,
+		CreatedAt:      now,
+		thinkingPipe:   thinkPipe,
+		ioPipe:         ioPipe,
+		slug:           slug,
+		state:          "idle",
+		pauseCh:        make(chan struct{}),
+		model:          model,
+		systemPrompt:   systemPrompt,
+		pid:            pid,
+		procName:       procName,
+		revealThinking: m.revealThinkingDefault.Load(),
+		updatedAt:      now,
 		modes: map[FileSlot]os.FileMode{
 			SlotDir:          0o755,
 			SlotCtl:          0o600,
@@ -865,35 +869,38 @@ func (s *Session) SetFileMode(slot FileSlot, mode os.FileMode) error {
 	return nil
 }
 
-func (s *Session) Overrides() (modelOverride, systemOverride string) {
+// RequestPatch returns the changes the user asked for on this agent's outbound
+// requests. The zero value means forward requests untouched.
+func (s *Session) RequestPatch() providers.RequestPatch {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.modelOverride, s.systemOverride
+	return providers.RequestPatch{Model: s.modelOverride, System: s.systemOverride, RevealThinking: s.revealThinking}
 }
 
 func (s *Session) Info() SessionInfo {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return SessionInfo{
-		Seq:           s.Seq,
-		ID:            s.ID,
-		Provider:      s.Provider,
-		Slug:          s.slug,
-		TopAliases:    append([]string(nil), s.topAliases...),
-		Source:        s.Source,
-		ParentID:      s.ParentID,
-		State:         s.state,
-		Model:         s.effectiveModelLocked(),
-		ModelOverride: s.modelOverride,
-		PID:           s.pid,
-		Process:       s.procName,
-		Turns:         s.turns,
-		InputTokens:   s.usage.InputTokens,
-		OutputTokens:  s.usage.OutputTokens,
-		IsUtility:     s.IsUtility,
-		CreatedAt:     s.CreatedAt,
-		UpdatedAt:     s.updatedAt,
-		LastError:     s.lastError,
+		Seq:            s.Seq,
+		ID:             s.ID,
+		Provider:       s.Provider,
+		Slug:           s.slug,
+		TopAliases:     append([]string(nil), s.topAliases...),
+		Source:         s.Source,
+		ParentID:       s.ParentID,
+		State:          s.state,
+		Model:          s.effectiveModelLocked(),
+		ModelOverride:  s.modelOverride,
+		RevealThinking: s.revealThinking,
+		PID:            s.pid,
+		Process:        s.procName,
+		Turns:          s.turns,
+		InputTokens:    s.usage.InputTokens,
+		OutputTokens:   s.usage.OutputTokens,
+		IsUtility:      s.IsUtility,
+		CreatedAt:      s.CreatedAt,
+		UpdatedAt:      s.updatedAt,
+		LastError:      s.lastError,
 	}
 }
 
@@ -1249,6 +1256,22 @@ func (s *Session) ExecCtl(raw string) error {
 			s.AppendTrace(fmt.Sprintf("CTL system=%q", compactOneLine(arg, 120)))
 			s.emitFirehose("ctl", fmt.Sprintf("system %s", compactOneLine(arg, 120)))
 
+		case "reveal-thinking":
+			var on bool
+			switch strings.ToLower(arg) {
+			case "", "on", "true", "1":
+				on = true
+			case "off", "false", "0":
+			default:
+				return fmt.Errorf("usage: reveal-thinking [on|off]")
+			}
+			s.mu.Lock()
+			s.revealThinking = on
+			s.updatedAt = time.Now()
+			s.mu.Unlock()
+			s.AppendTrace(fmt.Sprintf("CTL reveal-thinking=%t", on))
+			s.emitFirehose("ctl", fmt.Sprintf("reveal-thinking %s", onOff(on)))
+
 		case "clear", "reset":
 			s.mu.Lock()
 			s.messages = nil
@@ -1263,7 +1286,7 @@ func (s *Session) ExecCtl(raw string) error {
 
 		default:
 			s.AppendTrace(fmt.Sprintf("CTL unknown command %q", cmd))
-			return fmt.Errorf("unknown ctl command %q (valid: pause, resume, cancel, model <id>, system <prompt>, clear)", cmd)
+			return fmt.Errorf("unknown ctl command %q (valid: pause, resume, cancel, model <id>, system <prompt>, reveal-thinking [on|off], clear)", cmd)
 		}
 	}
 	return nil
@@ -1375,7 +1398,8 @@ func (s *Session) ReadSnapshot(slot FileSlot) []byte {
 		if s.systemOverride != "" {
 			fmt.Fprintf(&b, "system_override %s\n", compactOneLine(s.systemOverride, 200))
 		}
-		b.WriteString("# commands: pause | resume | cancel | model <id> | system <prompt> | clear\n")
+		fmt.Fprintf(&b, "reveal_thinking %s\n", onOff(s.revealThinking))
+		b.WriteString("# commands: pause | resume | cancel | model <id> | system <prompt> | reveal-thinking [on|off] | clear\n")
 		return b.Bytes()
 
 	case SlotIO, SlotThinking, SlotTrace:
@@ -1416,6 +1440,9 @@ func (s *Session) ReadSnapshot(slot FileSlot) []byte {
 		fmt.Fprintf(&b, "model: %s\n", s.effectiveModelLocked())
 		if s.modelOverride != "" {
 			fmt.Fprintf(&b, "model_override: %s\n", s.modelOverride)
+		}
+		if s.revealThinking {
+			fmt.Fprintf(&b, "reveal_thinking: on\n")
 		}
 		if s.pid > 0 {
 			fmt.Fprintf(&b, "pid: %d\n", s.pid)
@@ -1764,6 +1791,17 @@ func (s *Session) flushFirehosePartials() {
 		s.emitFirehose("io", textRem)
 	}
 }
+
+func onOff(b bool) string {
+	if b {
+		return "on"
+	}
+	return "off"
+}
+
+// SetRevealThinkingDefault sets whether new agents start with reveal-thinking on
+// (`agt up --reveal-thinking`). Existing agents keep their setting.
+func (m *Manager) SetRevealThinkingDefault(on bool) { m.revealThinkingDefault.Store(on) }
 
 func isReservedTopName(name string) bool {
 	switch name {
