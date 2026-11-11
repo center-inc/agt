@@ -227,7 +227,7 @@ func TestXNUFIFOStreamingZeroTokenPulseAndInPipe(t *testing.T) {
 	if err := worker.ExecCtl("pause\nmodel claude-opus-4-1\n"); err != nil {
 		t.Fatalf("ExecCtl: %v", err)
 	}
-	if mOver, _ := worker.Overrides(); mOver != "claude-opus-4-1" {
+	if mOver := worker.RequestPatch().Model; mOver != "claude-opus-4-1" {
 		t.Fatalf("expected model override claude-opus-4-1, got %q", mOver)
 	}
 

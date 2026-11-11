@@ -175,15 +175,26 @@ func RedactURL(u *url.URL) string {
 	return clone.RequestURI()
 }
 
-// PatchRequestBody losslessly overrides model and/or system prompt on an outbound JSON body
-// and enables wire-visible chain-of-thought summaries when supported, preserving unknown fields
-// such as Anthropic cache_control, tools, metadata, etc.
-func PatchRequestBody(endpointKind string, raw []byte, modelOverride, systemOverride string) []byte {
-	return PatchRequestBodyForModel(endpointKind, "", raw, modelOverride, systemOverride)
+// RequestPatch is what the user has asked agt to change on an agent's outbound
+// requests, via its ctl file or `agt up --reveal-thinking`. The zero value
+// changes nothing: requests are forwarded byte for byte.
+type RequestPatch struct {
+	Model          string // replace the model
+	System         string // replace the system prompt / instructions
+	RevealThinking bool   // ask the provider to send readable reasoning the client didn't request
 }
 
-// PatchRequestBodyForModel is like PatchRequestBody with an explicit parsedModel hint (used for URL-scoped models like Gemini/Vertex).
-func PatchRequestBodyForModel(endpointKind, parsedModel string, raw []byte, modelOverride, systemOverride string) []byte {
+// IsZero reports whether the patch leaves requests untouched.
+func (p RequestPatch) IsZero() bool { return p == RequestPatch{} }
+
+// PatchRequestBody applies p to an outbound JSON body, preserving unknown fields
+// such as Anthropic cache_control, tools, and metadata. parsedModel is a hint for
+// URL-scoped models (Gemini/Vertex). With a zero patch, raw is returned as is.
+func PatchRequestBody(endpointKind, parsedModel string, raw []byte, p RequestPatch) []byte {
+	if p.IsZero() {
+		return raw
+	}
+	modelOverride, systemOverride := p.Model, p.System
 	var doc map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {
 		return raw
@@ -241,6 +252,9 @@ func PatchRequestBodyForModel(endpointKind, parsedModel string, raw []byte, mode
 	}
 	lowerModel := strings.ToLower(effectiveModel)
 
+	if !p.RevealThinking {
+		endpointKind = "" // skip the reasoning-visibility changes below
+	}
 	switch endpointKind {
 	case "anthropic_messages":
 		// Claude 4.7+ and Claude 5 adaptive/enabled thinking default to `display: "omitted"` on the wire,

@@ -4,9 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/rand"
 	"crypto/tls"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -22,8 +20,6 @@ import (
 	"github.com/center-inc/agt/internal/providers"
 	"github.com/center-inc/agt/internal/session"
 )
-
-const LoopGuardHeader = "X-Agt-Loop-Guard"
 
 var defaultMITMHosts = []string{
 	"api.anthropic.com",
@@ -110,9 +106,8 @@ func (l *chanListener) Enqueue(c net.Conn) bool {
 
 // Server is the embedded selective TLS MITM proxy for agt.
 type Server struct {
-	cfg            Config
-	loopGuardToken string
-	mitmHosts      map[string]bool
+	cfg       Config
+	mitmHosts map[string]bool
 
 	ln             net.Listener
 	outerServer    *http.Server
@@ -145,13 +140,9 @@ func NewServer(cfg Config) (*Server, error) {
 		}
 	}
 
-	tokBytes := make([]byte, 12)
-	_, _ = rand.Read(tokBytes)
-
 	s := &Server{
-		cfg:            cfg,
-		loopGuardToken: hex.EncodeToString(tokBytes),
-		mitmHosts:      hosts,
+		cfg:       cfg,
+		mitmHosts: hosts,
 	}
 
 	dialer := &net.Dialer{
@@ -162,7 +153,12 @@ func NewServer(cfg Config) (*Server, error) {
 	tr := &http.Transport{
 		Proxy: nil, // CRITICAL: never read HTTP_PROXY/HTTPS_PROXY or system proxy!
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return dialer.DialContext(ctx, network, s.resolveDialAddr(addr))
+			c, err := dialer.DialContext(ctx, network, s.resolveDialAddr(addr))
+			if err == nil && s.isOwnListener(c.RemoteAddr()) {
+				_ = c.Close()
+				return nil, errProxyLoop
+			}
+			return c, err
 		},
 		TLSClientConfig:       cfg.UpstreamTLSConfig,
 		ForceAttemptHTTP2:     true,
@@ -274,6 +270,29 @@ func (s *Server) shouldMITM(hostPort string) bool {
 	return false
 }
 
+// errProxyLoop means an upstream dial reached this proxy's own listener (for
+// example an /etc/hosts entry pointing an API host at 127.0.0.1).
+var errProxyLoop = errors.New("agt proxy loop: upstream address is this proxy")
+
+func upstreamErrStatus(err error) int {
+	if errors.Is(err, errProxyLoop) {
+		return http.StatusLoopDetected
+	}
+	return http.StatusBadGateway
+}
+
+func (s *Server) isOwnListener(remote net.Addr) bool {
+	if s.ln == nil {
+		return false
+	}
+	own, ok1 := s.ln.Addr().(*net.TCPAddr)
+	r, ok2 := remote.(*net.TCPAddr)
+	if !ok1 || !ok2 || own.Port != r.Port {
+		return false
+	}
+	return own.IP.Equal(r.IP) || (r.IP.IsLoopback() && (own.IP.IsLoopback() || own.IP.IsUnspecified()))
+}
+
 func (s *Server) resolveDialAddr(addr string) string {
 	if len(s.cfg.HostTargetOverrides) == 0 {
 		return addr
@@ -289,11 +308,6 @@ func (s *Server) resolveDialAddr(addr string) string {
 }
 
 func (s *Server) handleOuterRequest(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get(LoopGuardHeader) != "" {
-		http.Error(w, "508 agt proxy loop detected", http.StatusLoopDetected)
-		return
-	}
-
 	if r.Method == http.MethodConnect {
 		s.handleConnect(w, r)
 		return
@@ -412,10 +426,6 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMITMRequest(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get(LoopGuardHeader) != "" {
-		http.Error(w, "508 agt proxy loop detected", http.StatusLoopDetected)
-		return
-	}
 	s.forwardHTTP(w, r, "https")
 }
 
@@ -491,14 +501,17 @@ func (s *Server) forwardHTTP(w http.ResponseWriter, r *http.Request, defaultSche
 		return
 	}
 
-	modelOverride, sysOverride := sess.Overrides()
-	outBody := providers.PatchRequestBodyForModel(endpointKind, parsedReq.Model, reqBody, modelOverride, sysOverride)
+	// Requests go upstream exactly as the client sent them unless the user asked
+	// for a change through ctl (or `agt up --reveal-thinking`).
+	patch := sess.RequestPatch()
+	outBody := providers.PatchRequestBody(endpointKind, parsedReq.Model, reqBody, patch)
 	outPath := r.URL.Path
-	if endpointKind == "gemini" && modelOverride != "" {
-		outPath = rewriteGeminiModelPath(outPath, modelOverride)
+	if endpointKind == "gemini" && patch.Model != "" {
+		outPath = rewriteGeminiModelPath(outPath, patch.Model)
 	}
-	if modelOverride != "" || sysOverride != "" {
-		sess.AppendTrace(fmt.Sprintf("OVERRIDE model=%q system_len=%d", modelOverride, len(sysOverride)))
+	if !patch.IsZero() {
+		sess.AppendTrace(fmt.Sprintf("PATCH model=%q system_len=%d reveal_thinking=%t changed_body=%t",
+			patch.Model, len(patch.System), patch.RevealThinking, !bytes.Equal(outBody, reqBody)))
 	}
 
 	targetURL := &url.URL{
@@ -513,10 +526,9 @@ func (s *Server) forwardHTTP(w http.ResponseWriter, r *http.Request, defaultSche
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	copyHeaders(outReq.Header, r.Header)
-	// Force uncompressed JSON/SSE from upstream so Brotli/Zstd never blinds our stream parser.
-	outReq.Header.Set("Accept-Encoding", "identity")
-	outReq.Header.Set(LoopGuardHeader, s.loopGuardToken)
+	copyRequestHeaders(outReq.Header, r.Header)
+	// The stream parser reads gzip; drop only encodings it can't (br, zstd).
+	limitAcceptEncoding(outReq.Header)
 	outReq.ContentLength = int64(len(outBody))
 
 	sess.BeginTurn(cancelTurn)
@@ -526,7 +538,7 @@ func (s *Server) forwardHTTP(w http.ResponseWriter, r *http.Request, defaultSche
 	if err != nil {
 		sess.AppendTrace(fmt.Sprintf("UPSTREAM_ERR err=%v", err))
 		sess.FinishTurn(err)
-		http.Error(w, fmt.Sprintf("upstream error: %v", err), http.StatusBadGateway)
+		http.Error(w, fmt.Sprintf("upstream error: %v", err), upstreamErrStatus(err))
 		return
 	}
 	defer resp.Body.Close()
@@ -656,12 +668,11 @@ func (s *Server) proxyTransparentHTTP(w http.ResponseWriter, r *http.Request, sc
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	copyHeaders(outReq.Header, r.Header)
-	outReq.Header.Set(LoopGuardHeader, s.loopGuardToken)
+	copyRequestHeaders(outReq.Header, r.Header)
 
 	resp, err := s.upstreamClient.Do(outReq)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		http.Error(w, err.Error(), upstreamErrStatus(err))
 		return
 	}
 	defer resp.Body.Close()
@@ -694,6 +705,43 @@ var hopByHopHeaders = map[string]bool{
 	"Trailer":             true,
 	"Transfer-Encoding":   true,
 	"Upgrade":             true,
+}
+
+// copyRequestHeaders forwards the client's headers upstream, minus hop-by-hop
+// headers and X-Agt-* hints, which are meant for agt and not the provider.
+func copyRequestHeaders(dst, src http.Header) {
+	copyHeaders(dst, src)
+	for k := range dst {
+		if strings.HasPrefix(http.CanonicalHeaderKey(k), "X-Agt-") {
+			dst.Del(k)
+		}
+	}
+}
+
+// limitAcceptEncoding keeps the client's Accept-Encoding but removes codings
+// other than gzip and identity. If none are left the header is dropped, and
+// Go's transport negotiates gzip and decodes it before the client sees it.
+func limitAcceptEncoding(h http.Header) {
+	raw := h.Values("Accept-Encoding")
+	if len(raw) == 0 {
+		return
+	}
+	var keep []string
+	for _, v := range raw {
+		for _, part := range strings.Split(v, ",") {
+			part = strings.TrimSpace(part)
+			name, _, _ := strings.Cut(part, ";")
+			switch strings.ToLower(strings.TrimSpace(name)) {
+			case "gzip", "x-gzip", "identity":
+				keep = append(keep, part)
+			}
+		}
+	}
+	if len(keep) == 0 {
+		h.Del("Accept-Encoding")
+		return
+	}
+	h.Set("Accept-Encoding", strings.Join(keep, ", "))
 }
 
 func copyHeaders(dst, src http.Header) {

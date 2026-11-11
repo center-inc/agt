@@ -46,6 +46,7 @@ func run(args []string) error {
 	sysProxy := fs.Bool("system-proxy", false, "configure macOS system HTTP/HTTPS proxy while running")
 	var extraHosts multiFlag
 	fs.Var(&extraHosts, "mitm-host", "additional hostname to TLS-intercept (repeatable)")
+	revealThinking := fs.Bool("reveal-thinking", false, "patch requests so providers send readable reasoning the client didn't ask for (off: forward requests untouched)")
 	showVersion := fs.Bool("version", false, "print version and exit")
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
@@ -68,6 +69,7 @@ func run(args []string) error {
 		ListenAddr:        *listenAddr,
 		ExtraMITMHosts:    extraHosts,
 		EnableSystemProxy: *sysProxy,
+		RevealThinking:    *revealThinking,
 		RejectSelfPID:     true,
 	})
 	if err != nil {

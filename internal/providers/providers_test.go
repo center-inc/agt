@@ -39,19 +39,39 @@ func TestAnthropicSSEAndLosslessPatch(t *testing.T) {
 		t.Fatalf("expected PreviousResponseID=req_011CgvG8hqeZ3VmpHKsJ5tsG IsUtilityHint=false, got prev=%q util=%v", ccDelta.PreviousResponseID, ccDelta.IsUtilityHint)
 	}
 
+	// Without an opt-in, nothing about the request changes.
 	adaptiveReq := []byte(`{"model":"claude-opus-5-5","thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"hi"}]}`)
-	patchedAdaptive := PatchRequestBodyForModel("anthropic_messages", "claude-opus-5-5", adaptiveReq, "", "")
+	if got := PatchRequestBody("anthropic_messages", "claude-opus-5-5", adaptiveReq, RequestPatch{}); string(got) != string(adaptiveReq) {
+		t.Fatalf("zero patch changed the body: %s", got)
+	}
+	if got := PatchRequestBody("anthropic_messages", "", adaptiveReq, RequestPatch{Model: "claude-sonnet-5-5"}); strings.Contains(string(got), "summarized") {
+		t.Fatalf("model override alone should not touch thinking display: %s", got)
+	}
+
+	reveal := RequestPatch{RevealThinking: true}
+	patchedAdaptive := PatchRequestBody("anthropic_messages", "claude-opus-5-5", adaptiveReq, reveal)
 	if !strings.Contains(string(patchedAdaptive), `"display":"summarized"`) {
-		t.Fatalf("expected adaptive thinking to add display=summarized, got %s", string(patchedAdaptive))
+		t.Fatalf("expected reveal-thinking to add display=summarized, got %s", string(patchedAdaptive))
 	}
 
 	geminiReq := []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}`)
-	patchedGemini := PatchRequestBodyForModel("gemini", "gemini-4-carbon", geminiReq, "", "")
+	if got := PatchRequestBody("gemini", "gemini-4-carbon", geminiReq, RequestPatch{}); string(got) != string(geminiReq) {
+		t.Fatalf("zero patch changed the gemini body: %s", got)
+	}
+	patchedGemini := PatchRequestBody("gemini", "gemini-4-carbon", geminiReq, reveal)
 	if !strings.Contains(string(patchedGemini), `"includeThoughts":true`) {
-		t.Fatalf("expected gemini thinkingConfig to add includeThoughts=true, got %s", string(patchedGemini))
+		t.Fatalf("expected reveal-thinking to add includeThoughts=true, got %s", string(patchedGemini))
 	}
 
-	patched := PatchRequestBody("anthropic_messages", rawReq, "claude-opus-4-1", "")
+	responsesReq := []byte(`{"model":"gpt-5.6-sol","reasoning":{"effort":"high"},"input":"hi"}`)
+	if got := PatchRequestBody("openai_responses", "", responsesReq, RequestPatch{}); string(got) != string(responsesReq) {
+		t.Fatalf("zero patch changed the responses body: %s", got)
+	}
+	if got := PatchRequestBody("openai_responses", "", responsesReq, reveal); !strings.Contains(string(got), `"summary":"auto"`) {
+		t.Fatalf("expected reveal-thinking to add reasoning.summary=auto, got %s", got)
+	}
+
+	patched := PatchRequestBody("anthropic_messages", "", rawReq, RequestPatch{Model: "claude-opus-4-1"})
 	if !strings.Contains(string(patched), `"cache_control":{"type":"ephemeral"}`) {
 		t.Fatalf("PatchRequestBody lost cache_control: %s", string(patched))
 	}
