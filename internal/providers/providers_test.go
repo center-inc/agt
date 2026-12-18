@@ -54,6 +54,26 @@ func TestAnthropicSSEAndLosslessPatch(t *testing.T) {
 		t.Fatalf("expected reveal-thinking to add display=summarized, got %s", string(patchedAdaptive))
 	}
 
+	// When the client omits `thinking` on an adaptive-capable model, reveal-thinking injects it,
+	// unless incompatible options (forced tool_choice, custom temperature, tiny max_tokens) are set.
+	omittedReq := []byte(`{"model":"claude-opus-5-5","max_tokens":16000,"messages":[{"role":"user","content":"hi"}]}`)
+	patchedOmitted := PatchRequestBody("anthropic_messages", "claude-opus-5-5", omittedReq, reveal)
+	if !strings.Contains(string(patchedOmitted), `"thinking":{"type":"adaptive","display":"summarized"}`) {
+		t.Fatalf("expected reveal-thinking to inject adaptive summarized thinking, got %s", string(patchedOmitted))
+	}
+	forcedToolReq := []byte(`{"model":"claude-opus-5-5","max_tokens":16000,"tool_choice":{"type":"any"},"messages":[{"role":"user","content":"hi"}]}`)
+	if got := PatchRequestBody("anthropic_messages", "claude-opus-5-5", forcedToolReq, reveal); strings.Contains(string(got), `"thinking"`) {
+		t.Fatalf("should not inject thinking with forced tool_choice: %s", got)
+	}
+	tinyReq := []byte(`{"model":"claude-opus-5-5","max_tokens":128,"messages":[{"role":"user","content":"title"}]}`)
+	if got := PatchRequestBody("anthropic_messages", "claude-opus-5-5", tinyReq, reveal); strings.Contains(string(got), `"thinking"`) {
+		t.Fatalf("should not inject thinking for tiny max_tokens probe: %s", got)
+	}
+	disabledReq := []byte(`{"model":"claude-opus-5-5","thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}`)
+	if got := PatchRequestBody("anthropic_messages", "claude-opus-5-5", disabledReq, reveal); string(got) != string(disabledReq) {
+		t.Fatalf("should not override explicit thinking.type=disabled: %s", got)
+	}
+
 	geminiReq := []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}`)
 	if got := PatchRequestBody("gemini", "gemini-4-carbon", geminiReq, RequestPatch{}); string(got) != string(geminiReq) {
 		t.Fatalf("zero patch changed the gemini body: %s", got)

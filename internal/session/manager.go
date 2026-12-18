@@ -1654,6 +1654,12 @@ func sanitizeSlug(input, fallback string) string {
 	return s
 }
 
+func (s *Session) DisplayLabel() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.displayLabelLocked()
+}
+
 func (s *Session) displayLabelLocked() string {
 	if len(s.topAliases) > 0 {
 		return s.topAliases[0]

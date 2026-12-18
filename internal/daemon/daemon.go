@@ -95,6 +95,7 @@ type StatusResponse struct {
 	CABundlePath    string                `json:"ca_bundle_path"`
 	CATrusted       bool                  `json:"ca_trusted"`
 	SystemProxy     bool                  `json:"system_proxy"`
+	RevealThinking  bool                  `json:"reveal_thinking,omitempty"`
 	SessionCount    int                   `json:"session_count"`
 	ActiveStreaming int64                 `json:"active_streaming"`
 	StartedAt       time.Time             `json:"started_at"`
@@ -247,6 +248,8 @@ func (d *Daemon) Start() error {
 	mux.HandleFunc("/v1/kill", d.handleKill)
 	mux.HandleFunc("/v1/proxy", d.handleProxyToggle)
 	mux.HandleFunc("/v1/tail", d.handleTail)
+	mux.HandleFunc("/v1/wire", d.handleWire)
+	mux.HandleFunc("/v1/wire/stream", d.handleWireStream)
 	mux.HandleFunc("/v1/shutdown", d.handleShutdown)
 
 	d.ctlHTTP = &http.Server{Handler: mux}
@@ -286,10 +289,28 @@ func (d *Daemon) Close() error {
 		}
 
 		var errs []error
+		// Tear down external resources (system proxy, TCP proxy port, NFS mount,
+		// session pipes) BEFORE closing the control socket so `agt down` does not
+		// return while port 8899 or the mount point are still held by this process.
+		//
 		// Only undo what this daemon did: Disable with no recorded services switches off
 		// the web proxy on every network service, clobbering a user's own proxy settings.
 		if d.sysProxy.Enabled() {
 			_ = d.sysProxy.Disable()
+		}
+
+		if d.proxySrv != nil {
+			if err := d.proxySrv.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if d.mountSrv != nil {
+			if err := d.mountSrv.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if d.manager != nil {
+			d.manager.Close()
 		}
 
 		if d.ctlHTTP != nil {
@@ -302,20 +323,6 @@ func (d *Daemon) Close() error {
 		}
 		_ = os.Remove(ControlSocketPath(d.cfg.StateDir))
 		_ = os.Remove(PIDFilePath(d.cfg.StateDir))
-
-		if d.mountSrv != nil {
-			if err := d.mountSrv.Close(); err != nil {
-				errs = append(errs, err)
-			}
-		}
-		if d.proxySrv != nil {
-			if err := d.proxySrv.Close(); err != nil {
-				errs = append(errs, err)
-			}
-		}
-		if d.manager != nil {
-			d.manager.Close()
-		}
 		retErr = errors.Join(errs...)
 	})
 	return retErr
@@ -330,19 +337,32 @@ func (d *Daemon) BuildStatus(includeSessions bool) StatusResponse {
 			infos = append(infos, s.Info())
 		}
 	}
+	var mountPoint string
+	var mounted bool
+	var nfsPort int
+	if d.mountSrv != nil {
+		mountPoint = d.mountSrv.MountPoint()
+		mounted = vfs.IsMountedDarwin(mountPoint)
+		nfsPort = d.mountSrv.Port()
+	}
+	var proxyAddr string
+	if d.proxySrv != nil {
+		proxyAddr = d.proxySrv.Addr()
+	}
 	return StatusResponse{
 		Running:         true,
 		Version:         version.Get(),
 		PID:             os.Getpid(),
-		MountPoint:      d.mountSrv.MountPoint(),
-		Mounted:         vfs.IsMountedDarwin(d.mountSrv.MountPoint()),
-		NFSPort:         d.mountSrv.Port(),
-		ProxyAddr:       d.proxySrv.Addr(),
+		MountPoint:      mountPoint,
+		Mounted:         mounted,
+		NFSPort:         nfsPort,
+		ProxyAddr:       proxyAddr,
 		StateDir:        d.cfg.StateDir,
 		CACertPath:      d.authority.CertPath(),
 		CABundlePath:    d.authority.BundlePath(),
 		CATrusted:       d.authority.IsTrustedDarwin(),
 		SystemProxy:     d.sysProxy.Enabled(),
+		RevealThinking:  d.cfg.RevealThinking,
 		SessionCount:    len(list),
 		ActiveStreaming: d.manager.ActiveStreamingCount(),
 		StartedAt:       d.startedAt,
@@ -351,6 +371,17 @@ func (d *Daemon) BuildStatus(includeSessions bool) StatusResponse {
 }
 
 func (d *Daemon) handleStatus(w http.ResponseWriter, r *http.Request) {
+	select {
+	case <-d.shutdownCh:
+		// Keep reporting Running=true while Close() finishes releasing the proxy
+		// port and NFS mount so `agt down` waits for teardown to complete.
+		writeJSON(w, http.StatusOK, StatusResponse{
+			Running: true,
+			PID:     os.Getpid(),
+		})
+		return
+	default:
+	}
 	inc := r.URL.Query().Get("sessions") == "1"
 	writeJSON(w, http.StatusOK, d.BuildStatus(inc))
 }
@@ -518,6 +549,66 @@ func (d *Daemon) handleTail(w http.ResponseWriter, r *http.Request) {
 				}
 				_ = rc.Flush()
 			}
+		}
+	}
+}
+
+type WireSnapshotResponse struct {
+	Events []proxy.WireEvent `json:"events"`
+	Stats  proxy.WireStats   `json:"stats"`
+}
+
+func (d *Daemon) handleWire(w http.ResponseWriter, r *http.Request) {
+	limit := 200
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			limit = n
+		}
+	}
+	events, stats := d.proxySrv.Wire().Snapshot(limit)
+	writeJSON(w, http.StatusOK, WireSnapshotResponse{Events: events, Stats: stats})
+}
+
+func (d *Daemon) handleWireStream(w http.ResponseWriter, r *http.Request) {
+	limit := 100
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			limit = n
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(http.StatusOK)
+	rc := http.NewResponseController(w)
+	_ = rc.Flush()
+
+	backlog, ch, unsub := d.proxySrv.Wire().Subscribe(limit)
+	defer unsub()
+
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	for _, ev := range backlog {
+		if err := enc.Encode(ev); err != nil {
+			return
+		}
+	}
+	_ = rc.Flush()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-d.shutdownCh:
+			return
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
+			if err := enc.Encode(ev); err != nil {
+				return
+			}
+			_ = rc.Flush()
 		}
 	}
 }

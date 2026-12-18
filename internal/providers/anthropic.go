@@ -212,11 +212,12 @@ func ParseAnthropicStream(r io.Reader, emit func(StreamEvent)) error {
 				} `json:"usage"`
 			} `json:"message"`
 			ContentBlock struct {
-				Type  string          `json:"type"`
-				ID    string          `json:"id"`
-				Name  string          `json:"name"`
-				Text  string          `json:"text"`
-				Input json.RawMessage `json:"input"`
+				Type     string          `json:"type"`
+				ID       string          `json:"id"`
+				Name     string          `json:"name"`
+				Text     string          `json:"text"`
+				Thinking string          `json:"thinking"`
+				Input    json.RawMessage `json:"input"`
 			} `json:"content_block"`
 			Delta struct {
 				Type        string `json:"type"`
@@ -261,6 +262,8 @@ func ParseAnthropicStream(r io.Reader, emit func(StreamEvent)) error {
 			blocks[ev.Index] = st
 			if ev.ContentBlock.Type == "text" && ev.ContentBlock.Text != "" {
 				emit(StreamEvent{Kind: EventTextDelta, Text: ev.ContentBlock.Text})
+			} else if ev.ContentBlock.Type == "thinking" && ev.ContentBlock.Thinking != "" {
+				emit(StreamEvent{Kind: EventThinkingDelta, Text: ev.ContentBlock.Thinking})
 			}
 
 		case "content_block_delta":

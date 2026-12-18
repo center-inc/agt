@@ -109,6 +109,7 @@ func (l *chanListener) Enqueue(c net.Conn) bool {
 type Server struct {
 	cfg       Config
 	mitmHosts map[string]bool
+	wire      *WireLog
 
 	ln             net.Listener
 	outerServer    *http.Server
@@ -141,9 +142,15 @@ func NewServer(cfg Config) (*Server, error) {
 		}
 	}
 
+	hostList := make([]string, 0, len(hosts))
+	for h := range hosts {
+		hostList = append(hostList, h)
+	}
+
 	s := &Server{
 		cfg:       cfg,
 		mitmHosts: hosts,
+		wire:      NewWireLog(hostList),
 	}
 
 	dialer := &net.Dialer{
@@ -232,8 +239,24 @@ func (s *Server) Addr() string {
 	return s.ln.Addr().String()
 }
 
+func (s *Server) Wire() *WireLog {
+	return s.wire
+}
+
 func (s *Server) Close() error {
 	var errs []error
+	if s.wire != nil {
+		s.wire.Close()
+	}
+	// Shut down the outer listener first so the proxy TCP port is released
+	// immediately instead of waiting behind in-flight MITM streams.
+	if s.outerServer != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		errs = append(errs, s.outerServer.Shutdown(ctx))
+		cancel()
+	} else if s.ln != nil {
+		_ = s.ln.Close()
+	}
 	if s.mitmListener != nil {
 		_ = s.mitmListener.Close()
 	}
@@ -241,14 +264,6 @@ func (s *Server) Close() error {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		errs = append(errs, s.mitmHTTPServer.Shutdown(ctx))
 		cancel()
-	}
-	if s.outerServer != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		errs = append(errs, s.outerServer.Shutdown(ctx))
-		cancel()
-	}
-	if s.ln != nil {
-		_ = s.ln.Close()
 	}
 	return errors.Join(errs...)
 }
@@ -347,6 +362,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 	// Non-LLM domains: fast blind TCP splice with Happy Eyeballs and zero PID/lsof/TLS overhead!
 	if !s.shouldMITM(targetHostPort) {
+		startTime := time.Now()
 		d := net.Dialer{
 			Timeout:       15 * time.Second,
 			FallbackDelay: 250 * time.Millisecond,
@@ -354,9 +370,27 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		}
 		upConn, err := d.DialContext(r.Context(), "tcp", s.resolveDialAddr(targetHostPort))
 		if err != nil {
+			s.wire.Record(WireEvent{
+				Time:       startTime,
+				DurationMs: time.Since(startTime).Milliseconds(),
+				Kind:       "passthrough",
+				State:      "error",
+				Method:     http.MethodConnect,
+				Host:       targetHostPort,
+				Error:      err.Error(),
+			})
 			http.Error(w, fmt.Sprintf("dial upstream %s: %v", targetHostPort, err), http.StatusBadGateway)
 			return
 		}
+		s.wire.Record(WireEvent{
+			Time:       startTime,
+			DurationMs: time.Since(startTime).Milliseconds(),
+			Kind:       "passthrough",
+			State:      "done",
+			Method:     http.MethodConnect,
+			Host:       targetHostPort,
+			Status:     http.StatusOK,
+		})
 
 		hj, ok := w.(http.Hijacker)
 		if !ok {
@@ -497,11 +531,41 @@ func (s *Server) forwardHTTP(w http.ResponseWriter, r *http.Request, defaultSche
 		r.Method, host, redactedURI, parsedReq.Model, meta.pid, meta.procName, parsedReq.Stream,
 	))
 
+	startTime := time.Now()
+	wireID := s.wire.Record(WireEvent{
+		Time:         startTime,
+		Kind:         "mitm",
+		State:        "in_flight",
+		SessionID:    sess.ID,
+		SessionLabel: sess.DisplayLabel(),
+		Provider:     parsedReq.Provider,
+		EndpointKind: endpointKind,
+		Model:        parsedReq.Model,
+		PID:          meta.pid,
+		Process:      meta.procName,
+		Method:       r.Method,
+		Host:         host,
+		Path:         redactedURI,
+		Stream:       parsedReq.Stream,
+		ReqBytes:     len(reqBody),
+		ReqHeaders:   RedactHeaders(r.Header),
+		ReqBody:      string(reqBody),
+	})
+
 	turnCtx, cancelTurn := context.WithCancel(r.Context())
 	defer cancelTurn()
 
 	// Hold outbound request if user executed `echo "pause" > ctl`!
+	if sess.Info().State == "paused" {
+		s.wire.Update(wireID, func(ev *WireEvent) { ev.State = "paused" })
+	}
 	if err := sess.WaitIfPaused(turnCtx); err != nil {
+		s.wire.Update(wireID, func(ev *WireEvent) {
+			ev.State = "error"
+			ev.Status = 499
+			ev.DurationMs = time.Since(startTime).Milliseconds()
+			ev.Error = "request cancelled while paused"
+		})
 		http.Error(w, "request cancelled while paused", 499)
 		return
 	}
@@ -514,9 +578,29 @@ func (s *Server) forwardHTTP(w http.ResponseWriter, r *http.Request, defaultSche
 	if endpointKind == "gemini" && patch.Model != "" {
 		outPath = rewriteGeminiModelPath(outPath, patch.Model)
 	}
+	bodyChanged := !bytes.Equal(outBody, reqBody)
 	if !patch.IsZero() {
-		sess.AppendTrace(fmt.Sprintf("PATCH model=%q system_len=%d reveal_thinking=%t changed_body=%t",
-			patch.Model, len(patch.System), patch.RevealThinking, !bytes.Equal(outBody, reqBody)))
+		cfgIn := providers.ReasoningConfigSummary(endpointKind, reqBody)
+		cfgOut := providers.ReasoningConfigSummary(endpointKind, outBody)
+		sess.AppendTrace(fmt.Sprintf("PATCH model=%q system_len=%d reveal_thinking=%t changed_body=%t cfg_in=%s cfg_out=%s",
+			patch.Model, len(patch.System), patch.RevealThinking, bodyChanged, cfgIn, cfgOut))
+		s.wire.Update(wireID, func(ev *WireEvent) {
+			ev.State = "in_flight"
+			ev.Patched = bodyChanged || outPath != r.URL.Path
+			ev.PatchModel = patch.Model
+			ev.PatchSystemLen = len(patch.System)
+			ev.PatchRevealThinking = patch.RevealThinking
+			ev.ConfigIn = cfgIn
+			ev.ConfigOut = cfgOut
+			if patch.Model != "" {
+				ev.Model = patch.Model
+			}
+			if bodyChanged {
+				ev.PatchedBody = string(outBody)
+			}
+		})
+	} else {
+		s.wire.Update(wireID, func(ev *WireEvent) { ev.State = "in_flight" })
 	}
 
 	targetURL := &url.URL{
@@ -528,6 +612,11 @@ func (s *Server) forwardHTTP(w http.ResponseWriter, r *http.Request, defaultSche
 
 	outReq, err := http.NewRequestWithContext(turnCtx, r.Method, targetURL.String(), bytes.NewReader(outBody))
 	if err != nil {
+		s.wire.Update(wireID, func(ev *WireEvent) {
+			ev.State = "error"
+			ev.DurationMs = time.Since(startTime).Milliseconds()
+			ev.Error = err.Error()
+		})
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -537,16 +626,28 @@ func (s *Server) forwardHTTP(w http.ResponseWriter, r *http.Request, defaultSche
 	outReq.ContentLength = int64(len(outBody))
 
 	sess.BeginTurn(cancelTurn)
-	startTime := time.Now()
+	startTime = time.Now()
 
 	resp, err := s.upstreamClient.Do(outReq)
 	if err != nil {
 		sess.AppendTrace(fmt.Sprintf("UPSTREAM_ERR err=%v", err))
 		sess.FinishTurn(err)
+		s.wire.Update(wireID, func(ev *WireEvent) {
+			ev.State = "error"
+			ev.Status = upstreamErrStatus(err)
+			ev.DurationMs = time.Since(startTime).Milliseconds()
+			ev.Error = err.Error()
+		})
 		http.Error(w, fmt.Sprintf("upstream error: %v", err), upstreamErrStatus(err))
 		return
 	}
 	defer resp.Body.Close()
+
+	respHeaders := RedactHeaders(resp.Header)
+	s.wire.Update(wireID, func(ev *WireEvent) {
+		ev.Status = resp.StatusCode
+		ev.RespHeaders = respHeaders
+	})
 
 	copyHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
@@ -555,11 +656,19 @@ func (s *Server) forwardHTTP(w http.ResponseWriter, r *http.Request, defaultSche
 
 	if resp.StatusCode >= 400 {
 		var errCap bytes.Buffer
-		_, _ = io.Copy(io.MultiWriter(w, limitWriter(&errCap, 4096)), resp.Body)
+		nWritten, _ := io.Copy(io.MultiWriter(w, limitWriter(&errCap, 4096)), resp.Body)
 		_ = rc.Flush()
 		errMsg := fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(errCap.String()))
 		sess.HandleStreamEvent(providers.StreamEvent{Kind: providers.EventError, Err: errMsg})
 		sess.FinishTurn(errors.New(errMsg))
+		s.wire.Update(wireID, func(ev *WireEvent) {
+			ev.State = "error"
+			ev.Status = resp.StatusCode
+			ev.DurationMs = time.Since(startTime).Milliseconds()
+			ev.RespBytes = int(nWritten)
+			ev.RespPreview = strings.TrimSpace(errCap.String())
+			ev.Error = errMsg
+		})
 		return
 	}
 
@@ -576,6 +685,29 @@ func (s *Server) forwardHTTP(w http.ResponseWriter, r *http.Request, defaultSche
 	if isSSE {
 		pr, pw := io.Pipe()
 		parseDone := make(chan error, 1)
+		var ssePreview bytes.Buffer
+		var sseMu sync.Mutex
+		emitWrapped := func(ev providers.StreamEvent) {
+			sess.HandleStreamEvent(ev)
+			sseMu.Lock()
+			if ssePreview.Len() < maxWireRespBodyLen {
+				switch ev.Kind {
+				case providers.EventThinkingDelta:
+					if ev.Text != "" {
+						ssePreview.WriteString(ev.Text)
+					}
+				case providers.EventTextDelta:
+					if ev.Text != "" {
+						ssePreview.WriteString(ev.Text)
+					}
+				case providers.EventToolCall:
+					fmt.Fprintf(&ssePreview, "\n[tool_call] %s(%s)\n", ev.ToolName, ev.ToolInput)
+				case providers.EventError:
+					fmt.Fprintf(&ssePreview, "\n[error] %s\n", ev.Err)
+				}
+			}
+			sseMu.Unlock()
+		}
 		go func() {
 			defer pr.Close()
 			var parseReader io.Reader = pr
@@ -590,11 +722,11 @@ func (s *Server) forwardHTTP(w http.ResponseWriter, r *http.Request, defaultSche
 			}
 			switch endpointKind {
 			case "anthropic_messages":
-				parseDone <- providers.ParseAnthropicStream(parseReader, sess.HandleStreamEvent)
+				parseDone <- providers.ParseAnthropicStream(parseReader, emitWrapped)
 			case "openai_chat", "openai_responses":
-				parseDone <- providers.ParseOpenAIStream(endpointKind, parseReader, sess.HandleStreamEvent)
+				parseDone <- providers.ParseOpenAIStream(endpointKind, parseReader, emitWrapped)
 			case "gemini":
-				parseDone <- providers.ParseGeminiStream(parseReader, sess.HandleStreamEvent)
+				parseDone <- providers.ParseGeminiStream(parseReader, emitWrapped)
 			default:
 				_, _ = io.Copy(io.Discard, parseReader)
 				parseDone <- nil
@@ -603,9 +735,11 @@ func (s *Server) forwardHTTP(w http.ResponseWriter, r *http.Request, defaultSche
 
 		buf := make([]byte, 4096)
 		var copyErr error
+		var respBytes int
 		for {
 			n, rErr := resp.Body.Read(buf)
 			if n > 0 {
+				respBytes += n
 				chunk := buf[:n]
 				if _, wErr := w.Write(chunk); wErr != nil {
 					copyErr = wErr
@@ -630,8 +764,23 @@ func (s *Server) forwardHTTP(w http.ResponseWriter, r *http.Request, defaultSche
 		} else if parseErr != nil {
 			turnErr = parseErr
 		}
-		sess.AppendTrace(fmt.Sprintf("RESP status=%d dur_ms=%d err=%v", resp.StatusCode, time.Since(startTime).Milliseconds(), turnErr))
+		durMs := time.Since(startTime).Milliseconds()
+		sess.AppendTrace(fmt.Sprintf("RESP status=%d dur_ms=%d err=%v", resp.StatusCode, durMs, turnErr))
 		sess.FinishTurn(turnErr)
+		sseMu.Lock()
+		preview := strings.TrimSpace(ssePreview.String())
+		sseMu.Unlock()
+		s.wire.Update(wireID, func(ev *WireEvent) {
+			ev.DurationMs = durMs
+			ev.RespBytes = respBytes
+			ev.RespPreview = preview
+			if turnErr != nil {
+				ev.State = "error"
+				ev.Error = turnErr.Error()
+			} else {
+				ev.State = "done"
+			}
+		})
 		return
 	}
 
@@ -657,11 +806,29 @@ func (s *Server) forwardHTTP(w http.ResponseWriter, r *http.Request, defaultSche
 	case "gemini":
 		providers.ParseGeminiJSON(decodeBytes, sess.HandleStreamEvent)
 	}
-	sess.AppendTrace(fmt.Sprintf("RESP status=%d dur_ms=%d bytes=%d", resp.StatusCode, time.Since(startTime).Milliseconds(), len(rawResp)))
+	durMs := time.Since(startTime).Milliseconds()
+	sess.AppendTrace(fmt.Sprintf("RESP status=%d dur_ms=%d bytes=%d", resp.StatusCode, durMs, len(rawResp)))
 	sess.FinishTurn(copyErr)
+	s.wire.Update(wireID, func(ev *WireEvent) {
+		ev.DurationMs = durMs
+		ev.RespBytes = len(rawResp)
+		ev.RespPreview = string(decodeBytes)
+		if copyErr != nil {
+			ev.State = "error"
+			ev.Error = copyErr.Error()
+		} else {
+			ev.State = "done"
+		}
+	})
 }
 
 func (s *Server) proxyTransparentHTTP(w http.ResponseWriter, r *http.Request, scheme, host string) {
+	var meta connMeta
+	if v := r.Context().Value(metaCtxKey{}); v != nil {
+		meta = v.(connMeta)
+	}
+	startTime := time.Now()
+	redactedURI := providers.RedactURL(r.URL)
 	targetURL := &url.URL{
 		Scheme:   scheme,
 		Host:     host,
@@ -677,6 +844,20 @@ func (s *Server) proxyTransparentHTTP(w http.ResponseWriter, r *http.Request, sc
 
 	resp, err := s.upstreamClient.Do(outReq)
 	if err != nil {
+		s.wire.Record(WireEvent{
+			Time:       startTime,
+			DurationMs: time.Since(startTime).Milliseconds(),
+			Kind:       "http",
+			State:      "error",
+			PID:        meta.pid,
+			Process:    meta.procName,
+			Method:     r.Method,
+			Host:       host,
+			Path:       redactedURI,
+			Status:     upstreamErrStatus(err),
+			ReqHeaders: RedactHeaders(r.Header),
+			Error:      err.Error(),
+		})
 		http.Error(w, err.Error(), upstreamErrStatus(err))
 		return
 	}
@@ -686,18 +867,35 @@ func (s *Server) proxyTransparentHTTP(w http.ResponseWriter, r *http.Request, sc
 	w.WriteHeader(resp.StatusCode)
 	rc := http.NewResponseController(w)
 	buf := make([]byte, 8192)
+	var respBytes int
 	for {
 		n, rErr := resp.Body.Read(buf)
 		if n > 0 {
+			respBytes += n
 			if _, wErr := w.Write(buf[:n]); wErr != nil {
-				return
+				break
 			}
 			_ = rc.Flush()
 		}
 		if rErr != nil {
-			return
+			break
 		}
 	}
+	s.wire.Record(WireEvent{
+		Time:        startTime,
+		DurationMs:  time.Since(startTime).Milliseconds(),
+		Kind:        "http",
+		State:       "done",
+		PID:         meta.pid,
+		Process:     meta.procName,
+		Method:      r.Method,
+		Host:        host,
+		Path:        redactedURI,
+		Status:      resp.StatusCode,
+		RespBytes:   respBytes,
+		ReqHeaders:  RedactHeaders(r.Header),
+		RespHeaders: RedactHeaders(resp.Header),
+	})
 }
 
 var hopByHopHeaders = map[string]bool{

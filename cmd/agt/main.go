@@ -28,6 +28,7 @@ import (
 	"github.com/center-inc/agt/internal/session"
 	"github.com/center-inc/agt/internal/version"
 	"github.com/center-inc/agt/internal/vfs"
+	"github.com/center-inc/agt/internal/webui"
 )
 
 func main() {
@@ -53,6 +54,8 @@ func main() {
 		err = cmdTail(args)
 	case "top":
 		err = agtop.Main(args, daemon.DefaultMountPoint())
+	case "ui", "web":
+		err = cmdUI(args)
 	case "env":
 		err = cmdEnv(args)
 	case "ca":
@@ -90,6 +93,7 @@ Usage:
   agt ls [--json]
   agt tail [agent|provider|path] [-n 25] [--thinking] [--channel <name>] [--json] [--no-color]
   agt top [-d 1s] [--all] [--once] [--mount ~/.agt/fs]   (same as agtop)
+  agt ui [--listen 127.0.0.1:8898] [--mount ~/.agt/fs] [--no-open]
   agt env [--fish] [--unset]
   agt ca [path | bundle | trust]
   agt proxy [on | off | status]
@@ -185,6 +189,10 @@ func cmdUp(args []string) error {
 	if err != nil {
 		return err
 	}
+	var logOffset int64
+	if fi, statErr := logFile.Stat(); statErr == nil {
+		logOffset = fi.Size()
+	}
 
 	cmd := exec.Command(agtd, daemonArgs...)
 	cmd.Stdout = logFile
@@ -196,12 +204,20 @@ func cmdUp(args []string) error {
 	}
 	_ = logFile.Close()
 
-	deadline := time.Now().Add(8 * time.Second)
+	// Detect early daemon exit (e.g. bind failure or mount error) instead of
+	// sitting through the full startup timeout.
+	exitCh := make(chan error, 1)
+	go func() { exitCh <- cmd.Wait() }()
+
+	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		if st, err := daemon.QueryStatus(*stateDir, false); err == nil && st.Mounted {
 			fmt.Printf("agt up (agtd pid %d)\n", st.PID)
 			fmt.Printf("  Mounted:    %s\n", st.MountPoint)
 			fmt.Printf("  MITM Proxy: http://%s\n", st.ProxyAddr)
+			if st.RevealThinking {
+				fmt.Printf("  Reveal CoT: on (default for new agents)\n")
+			}
 			fmt.Printf("  Root CA:    %s (trusted=%t)\n", st.CACertPath, st.CATrusted)
 			fmt.Printf("  Watch Live: tail -f %s/log   (or `agt tail`)\n", st.MountPoint)
 			if !st.CATrusted {
@@ -211,9 +227,37 @@ func cmdUp(args []string) error {
 			}
 			return nil
 		}
-		time.Sleep(80 * time.Millisecond)
+		select {
+		case waitErr := <-exitCh:
+			if msg := readLogTail(logPath, logOffset); msg != "" {
+				return fmt.Errorf("agtd failed to start: %s", msg)
+			}
+			if waitErr != nil {
+				return fmt.Errorf("agtd exited during startup: %w (check %s)", waitErr, logPath)
+			}
+			return fmt.Errorf("agtd exited during startup (check %s)", logPath)
+		case <-time.After(80 * time.Millisecond):
+		}
 	}
 	return fmt.Errorf("timed out waiting for agtd to mount %s (check %s)", *mountPoint, logPath)
+}
+
+func readLogTail(path string, offset int64) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	if offset > 0 {
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			return ""
+		}
+	}
+	b, err := io.ReadAll(io.LimitReader(f, 4096))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
 }
 
 func cmdDown(args []string) error {
@@ -231,12 +275,21 @@ func cmdDown(args []string) error {
 		if postErr == nil {
 			_ = resp.Body.Close()
 		}
-		deadline := time.Now().Add(5 * time.Second)
+		deadline := time.Now().Add(12 * time.Second)
 		for time.Now().Before(deadline) {
 			if _, qErr := daemon.QueryStatus(*stateDir, false); qErr != nil {
 				break
 			}
 			time.Sleep(60 * time.Millisecond)
+		}
+		if st.PID > 0 {
+			pidDeadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(pidDeadline) {
+				if err := syscall.Kill(st.PID, 0); err == syscall.ESRCH {
+					break
+				}
+				time.Sleep(40 * time.Millisecond)
+			}
 		}
 		_ = vfs.ForceUnmountDarwin(st.MountPoint)
 		fmt.Printf("agt stopped and unmounted %s\n", st.MountPoint)
@@ -285,6 +338,9 @@ func cmdStatus(args []string) error {
 	fmt.Printf("Mount:        %s (mounted=%t, nfs_port=%d)\n", st.MountPoint, st.Mounted, st.NFSPort)
 	fmt.Printf("MITM Proxy:   http://%s\n", st.ProxyAddr)
 	fmt.Printf("System Proxy: %t\n", st.SystemProxy)
+	if st.RevealThinking {
+		fmt.Printf("Reveal CoT:   on (default for new agents)\n")
+	}
 	fmt.Printf("Root CA:      %s (keychain_trusted=%t)\n", st.CACertPath, st.CATrusted)
 	if st.CABundlePath != "" {
 		fmt.Printf("CA Bundle:    %s\n", st.CABundlePath)
@@ -809,5 +865,45 @@ func cmdVersion(args []string) error {
 	default:
 		fmt.Printf("agtd %s (running)\n", daemonVersion)
 	}
+	return nil
+}
+
+func cmdUI(args []string) error {
+	fs := flag.NewFlagSet("ui", flag.ContinueOnError)
+	listenAddr := fs.String("listen", "127.0.0.1:8898", "HTTP listen address for the web UI")
+	mountPoint := fs.String("mount", daemon.DefaultMountPoint(), "mount path for the agt filesystem")
+	stateDir := fs.String("state-dir", daemon.DefaultStateDir(), "state directory")
+	noOpen := fs.Bool("no-open", false, "do not open the browser automatically")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	srv := webui.NewServer(webui.Config{
+		ListenAddr: *listenAddr,
+		MountPoint: *mountPoint,
+		StateDir:   *stateDir,
+	})
+	if err := srv.Start(); err != nil {
+		return fmt.Errorf("start web UI: %w", err)
+	}
+	defer srv.Close()
+
+	uiURL := srv.URL()
+	fmt.Printf("agt ui listening on %s\n", uiURL)
+	fmt.Printf("  Mount: %s\n", *mountPoint)
+	if st, err := daemon.QueryStatus(*stateDir, false); err == nil && st.Running {
+		fmt.Printf("  Proxy: http://%s (agtd pid %d)\n", st.ProxyAddr, st.PID)
+	} else {
+		fmt.Printf("  Note:  agtd does not appear to be running (start with `agt up`)\n")
+	}
+	fmt.Println("  Press Ctrl+C to stop.")
+
+	if !*noOpen {
+		_ = exec.Command("open", uiURL).Start()
+	}
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	<-sigCh
 	return nil
 }

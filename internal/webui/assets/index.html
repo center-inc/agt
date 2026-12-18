@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark light">
+  <title>agt — Live LLM Proxy &amp; Agent Filesystem</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-brand">
+        <div class="logo-mark" aria-hidden="true">agt</div>
+        <div class="brand-text">
+          <h1 class="brand-title">agt</h1>
+          <span class="conn-pill" id="conn-pill" data-state="connecting">
+            <span class="pulse-dot" aria-hidden="true"></span>
+            <span id="conn-label">Connecting…</span>
+          </span>
+        </div>
+        <div class="env-pills">
+          <span class="env-chip" id="proxy-addr-chip" title="MITM proxy address">127.0.0.1:8899</span>
+          <span class="env-chip mono" id="mount-chip">~/.agt/fs</span>
+        </div>
+      </div>
+
+      <div class="topbar-kpis" aria-label="Live telemetry">
+        <div class="kpi">
+          <span class="kpi-label">Agents</span>
+          <span class="kpi-value" id="kpi-agents">0</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">Streaming</span>
+          <span class="kpi-value kpi-live" id="kpi-streaming">0</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">Tokens</span>
+          <span class="kpi-value" id="kpi-tokens">0</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">Rate</span>
+          <span class="kpi-value kpi-sky" id="kpi-rate">—</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">Wire MITM / Splice</span>
+          <span class="kpi-value" id="kpi-wire">0 / 0</span>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-toggle-utility" aria-pressed="false">
+          Utility: Off
+        </button>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-stage-zoom" aria-pressed="false" aria-label="Toggle large presentation text">
+          A+
+        </button>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-theme" aria-label="Switch color theme">
+          Light
+        </button>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-open-spawn">
+          + Spawn
+        </button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <aside class="sidebar" aria-label="Navigation and agents">
+        <nav class="sidebar-nav" aria-label="Primary views">
+          <button type="button" class="nav-item" id="nav-wire" data-view="wire" aria-current="page">
+            <span class="nav-icon" aria-hidden="true">⇄</span>
+            <span class="nav-label">Proxy Wire Tap</span>
+            <span class="nav-badge" id="badge-wire">0</span>
+          </button>
+          <button type="button" class="nav-item" id="nav-firehose" data-view="firehose">
+            <span class="nav-icon" aria-hidden="true">≋</span>
+            <span class="nav-label">Live Firehose</span>
+            <span class="nav-badge" id="badge-firehose">0</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-section-header">
+          <h2>Agent Fleet</h2>
+          <span class="count-pill" id="sidebar-agent-count">0</span>
+        </div>
+
+        <search class="sidebar-search">
+          <label class="sr-only" for="agent-filter">Filter agents</label>
+          <input type="search" id="agent-filter" class="input input-sm" placeholder="Filter agents, model, PID…">
+        </search>
+
+        <ul class="agent-list" id="agent-list" aria-label="Active agents"></ul>
+      </aside>
+
+      <main class="main-stage" id="main-stage">
+        <div class="banner banner-error" id="mount-error-banner" hidden></div>
+
+        <!-- VIEW 1: PROXY WIRE TAP -->
+        <section class="stage-view" id="view-wire" aria-label="Proxy wire tap">
+          <div class="wire-pipeline" aria-label="Selective TLS MITM architecture">
+            <div class="pipeline-node">
+              <div class="pipeline-title">Local Processes</div>
+              <div class="pipeline-chips" id="pipe-processes">
+                <span class="muted">Waiting for traffic…</span>
+              </div>
+            </div>
+            <div class="pipeline-arrow" aria-hidden="true">→</div>
+            <div class="pipeline-node pipeline-node-proxy">
+              <div class="pipeline-title">agt Selective TLS MITM</div>
+              <div class="pipeline-proxy-meta">
+                <span class="mono" id="pipe-proxy-addr">127.0.0.1:8899</span>
+                <span class="chip chip-sky" id="pipe-mitm-count">0 MITM</span>
+                <span class="chip chip-amber" id="pipe-patched-count">0 Patched</span>
+                <span class="chip chip-muted" id="pipe-splice-count">0 Blind Splice</span>
+              </div>
+            </div>
+            <div class="pipeline-arrow" aria-hidden="true">→</div>
+            <div class="pipeline-node">
+              <div class="pipeline-title">Upstream Hosts</div>
+              <div class="pipeline-chips" id="pipe-hosts">
+                <span class="muted">No hosts seen yet</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="banner banner-info" id="wire-synthetic-banner" hidden>
+            Showing wire exchanges reconstructed from <code>~/.agt/fs/*/trace</code>. Restart <code>agtd</code> (<code>make install &amp;&amp; agt down &amp;&amp; agt up</code>) to unlock live raw HTTP headers, full JSON request bodies, patch diffs, and passthrough CONNECT visibility.
+          </div>
+
+          <search class="toolbar">
+            <div class="pill-group" id="wire-filter-pills" role="group" aria-label="Filter wire mode">
+              <button type="button" class="pill" data-wire-filter="all" aria-pressed="true">All</button>
+              <button type="button" class="pill" data-wire-filter="mitm" aria-pressed="false">MITM</button>
+              <button type="button" class="pill" data-wire-filter="patched" aria-pressed="false">Patched</button>
+              <button type="button" class="pill" data-wire-filter="passthrough" aria-pressed="false">Blind Splice</button>
+              <button type="button" class="pill" data-wire-filter="http" aria-pressed="false">Other HTTP</button>
+              <button type="button" class="pill" data-wire-filter="error" aria-pressed="false">Errors</button>
+            </div>
+            <div class="toolbar-right">
+              <label class="sr-only" for="wire-search">Search wire requests</label>
+              <input type="search" id="wire-search" class="input input-sm" placeholder="Search host, path, model, PID…">
+            </div>
+          </search>
+
+          <div class="wire-split" id="wire-split">
+            <div class="wire-table-wrap">
+              <table class="data-table wire-table">
+                <thead>
+                  <tr>
+                    <th>Time</th>
+                    <th>Mode</th>
+                    <th>Process</th>
+                    <th>Agent</th>
+                    <th>Request</th>
+                    <th>Model</th>
+                    <th>Status</th>
+                    <th class="num">Latency</th>
+                    <th class="num">Bytes</th>
+                  </tr>
+                </thead>
+                <tbody id="wire-tbody"></tbody>
+              </table>
+              <div class="empty-state" id="wire-empty" hidden>
+                <p>No proxy requests captured yet.</p>
+                <p class="muted">Run <code>eval "$(agt env)"</code> in a terminal and launch Claude Code, Codex, Gemini CLI, Grok, or curl.</p>
+              </div>
+            </div>
+
+            <section class="wire-inspector" id="wire-inspector" aria-label="Selected wire request inspector">
+              <div class="inspector-placeholder" id="wire-inspector-empty">
+                <p>Select any intercepted request to inspect what crossed the wire.</p>
+                <p class="muted">See redacted headers, exact system prompt, declared tools, hidden harness reminders, and any <code>ctl</code> wire patches.</p>
+              </div>
+              <div class="inspector-body" id="wire-inspector-body" hidden>
+                <div class="inspector-header">
+                  <div class="inspector-title-row">
+                    <span class="badge" id="wi-mode-badge">MITM</span>
+                    <code class="wi-endpoint" id="wi-endpoint">POST api.anthropic.com/v1/messages</code>
+                    <button type="button" class="btn btn-ghost btn-xs" id="wi-jump-agent" hidden>Inspect Agent →</button>
+                    <button type="button" class="btn btn-ghost btn-xs" id="wi-close" aria-label="Close inspector">✕</button>
+                  </div>
+                  <div class="inspector-meta" id="wi-meta"></div>
+                  <div class="wire-patch-banner" id="wi-patch-banner"></div>
+                </div>
+
+                <div class="tabs-bar" role="tablist" aria-label="Wire inspector views" id="wi-tablist">
+                  <button type="button" role="tab" id="wi-tab-parsed" data-wi-tab="parsed" aria-selected="true">Parsed Payload</button>
+                  <button type="button" role="tab" id="wi-tab-json" data-wi-tab="json" aria-selected="false">Request JSON</button>
+                  <button type="button" role="tab" id="wi-tab-diff" data-wi-tab="diff" aria-selected="false">Wire Patch</button>
+                  <button type="button" role="tab" id="wi-tab-headers" data-wi-tab="headers" aria-selected="false">Headers</button>
+                  <button type="button" role="tab" id="wi-tab-response" data-wi-tab="response" aria-selected="false">Response</button>
+                </div>
+
+                <div class="inspector-panels">
+                  <div role="tabpanel" id="wi-panel-parsed" aria-labelledby="wi-tab-parsed"></div>
+                  <div role="tabpanel" id="wi-panel-json" aria-labelledby="wi-tab-json" hidden></div>
+                  <div role="tabpanel" id="wi-panel-diff" aria-labelledby="wi-tab-diff" hidden></div>
+                  <div role="tabpanel" id="wi-panel-headers" aria-labelledby="wi-tab-headers" hidden></div>
+                  <div role="tabpanel" id="wi-panel-response" aria-labelledby="wi-tab-response" hidden></div>
+                </div>
+              </div>
+            </section>
+          </div>
+        </section>
+
+        <!-- VIEW 2: LIVE FIREHOSE -->
+        <section class="stage-view" id="view-firehose" aria-label="Live firehose" hidden>
+          <search class="toolbar">
+            <div class="pill-group" id="fh-channel-pills" role="group" aria-label="Filter channel">
+              <button type="button" class="pill" data-fh-ch="all" aria-pressed="true">All</button>
+              <button type="button" class="pill" data-fh-ch="thinking" aria-pressed="false">Thinking</button>
+              <button type="button" class="pill" data-fh-ch="tool" aria-pressed="false">Tools</button>
+              <button type="button" class="pill" data-fh-ch="io" aria-pressed="false">I/O</button>
+              <button type="button" class="pill" data-fh-ch="user" aria-pressed="false">User</button>
+              <button type="button" class="pill" data-fh-ch="ctl" aria-pressed="false">Ctl</button>
+              <button type="button" class="pill" data-fh-ch="error" aria-pressed="false">Errors</button>
+            </div>
+            <div class="toolbar-right">
+              <label class="sr-only" for="fh-search">Search firehose</label>
+              <input type="search" id="fh-search" class="input input-sm" placeholder="Filter text or agent…">
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-fh-autoscroll" aria-pressed="true">Auto-follow: On</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-fh-clear">Clear</button>
+            </div>
+          </search>
+
+          <div class="firehose-shell">
+            <div class="firehose-command-hint">
+              <span>Equivalent Unix stream:</span>
+              <code>tail -f ~/.agt/fs/log</code>
+              <span class="muted">or 0ms XNU FIFO:</span>
+              <code>cat ~/.agt/fs/log.pipe</code>
+            </div>
+            <div class="firehose-feed" id="firehose-feed" role="log" aria-live="polite"></div>
+          </div>
+        </section>
+
+        <!-- VIEW 3: AGENT INSPECTOR -->
+        <section class="stage-view" id="view-agent" aria-label="Agent inspector" hidden>
+          <div class="agent-header-card">
+            <div class="agent-header-top">
+              <div class="agent-identity">
+                <span class="provider-dot" id="ag-provider-dot" aria-hidden="true"></span>
+                <h2 class="agent-name" id="ag-name">claude1</h2>
+                <span class="state-badge" id="ag-state">idle</span>
+                <span class="chip mono" id="ag-model">claude-sonnet</span>
+                <span class="chip chip-amber mono" id="ag-model-override" hidden></span>
+                <span class="chip chip-muted mono" id="ag-proc" hidden></span>
+              </div>
+              <div class="agent-path-group">
+                <code class="vfs-path-chip" id="ag-vfs-path">~/.agt/fs/claude1</code>
+                <button type="button" class="btn btn-ghost btn-xs" id="btn-copy-vfs">Copy path</button>
+              </div>
+            </div>
+
+            <div class="agent-metrics-row" id="ag-metrics"></div>
+
+            <div class="ctl-bar" aria-label="Plan 9 control plane">
+              <div class="ctl-actions">
+                <button type="button" class="btn btn-sm" id="ctl-pause">Pause</button>
+                <button type="button" class="btn btn-sm" id="ctl-cancel">Cancel Turn</button>
+                <button type="button" class="btn btn-sm" id="ctl-reveal" aria-pressed="false">Reveal Thinking: Off</button>
+                <button type="button" class="btn btn-sm" id="ctl-model">Swap Model…</button>
+                <button type="button" class="btn btn-sm" id="ctl-system">System Prompt…</button>
+                <button type="button" class="btn btn-danger btn-sm" id="ctl-kill">Kill</button>
+              </div>
+              <code class="ctl-hint" id="ctl-hint">echo "pause" &gt; ~/.agt/fs/claude1/ctl</code>
+            </div>
+          </div>
+
+          <div class="tabs-bar" role="tablist" aria-label="Agent files" id="ag-tablist">
+            <button type="button" role="tab" id="ag-tab-context" data-ag-tab="context" aria-selected="true">Conversation <code>context</code></button>
+            <button type="button" role="tab" id="ag-tab-thinking" data-ag-tab="thinking" aria-selected="false">Thinking <code>thinking</code></button>
+            <button type="button" role="tab" id="ag-tab-trace" data-ag-tab="trace" aria-selected="false">Wire Trace <code>trace</code></button>
+            <button type="button" role="tab" id="ag-tab-files" data-ag-tab="files" aria-selected="false">Unix Files <code>~/.agt/fs</code></button>
+            <button type="button" role="tab" id="ag-tab-prompt" data-ag-tab="prompt" aria-selected="false">Send Prompt <code>io</code></button>
+          </div>
+
+          <div class="agent-panels">
+            <div role="tabpanel" id="ag-panel-context" aria-labelledby="ag-tab-context"></div>
+            <div role="tabpanel" id="ag-panel-thinking" aria-labelledby="ag-tab-thinking" hidden></div>
+            <div role="tabpanel" id="ag-panel-trace" aria-labelledby="ag-tab-trace" hidden></div>
+            <div role="tabpanel" id="ag-panel-files" aria-labelledby="ag-tab-files" hidden></div>
+            <div role="tabpanel" id="ag-panel-prompt" aria-labelledby="ag-tab-prompt" hidden></div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- TOAST REGION -->
+  <div class="toast-region" id="toast-region" aria-live="polite"></div>
+
+  <!-- MODAL: SPAWN AGENT -->
+  <dialog id="dlg-spawn" class="modal" closedby="any" aria-labelledby="dlg-spawn-title">
+    <form method="dialog" class="modal-form" id="form-spawn">
+      <div class="modal-header">
+        <h1 id="dlg-spawn-title">Spawn Headless Agent</h1>
+        <button type="submit" value="cancel" class="btn btn-ghost btn-xs" aria-label="Close">✕</button>
+      </div>
+      <p class="modal-sub">Creates a new agent directory under <code>~/.agt/fs/by-provider/&lt;provider&gt;/&lt;name&gt;</code> (equivalent to <code>mkdir</code>).</p>
+      <div class="field">
+        <label for="spawn-provider">Provider</label>
+        <select id="spawn-provider" class="input" required>
+          <option value="claude">Claude (Anthropic)</option>
+          <option value="openai">OpenAI / Codex</option>
+          <option value="gemini">Gemini (Google)</option>
+          <option value="grok">Grok (xAI)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="spawn-name">Agent Name</label>
+        <input type="text" id="spawn-name" class="input" placeholder="reviewer" required autofocus>
+      </div>
+      <div class="field">
+        <label for="spawn-model">Model (optional)</label>
+        <input type="text" id="spawn-model" class="input mono" placeholder="Default provider model">
+      </div>
+      <div class="field">
+        <label for="spawn-system">System Prompt (optional)</label>
+        <textarea id="spawn-system" class="input" rows="3" placeholder="You are a concise code reviewer…"></textarea>
+      </div>
+      <div class="modal-footer">
+        <button type="submit" value="cancel" class="btn btn-ghost">Cancel</button>
+        <button type="submit" value="confirm" class="btn btn-primary">Spawn Agent</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- MODAL: MODEL OVERRIDE -->
+  <dialog id="dlg-model" class="modal" closedby="any" aria-labelledby="dlg-model-title">
+    <form method="dialog" class="modal-form" id="form-model">
+      <div class="modal-header">
+        <h1 id="dlg-model-title">Hot-Swap Model on the Wire</h1>
+        <button type="submit" value="cancel" class="btn btn-ghost btn-xs" aria-label="Close">✕</button>
+      </div>
+      <p class="modal-sub">Writes <code>model &lt;id&gt;</code> to this agent's <code>ctl</code> file. Preserves tools, <code>cache_control</code>, and history.</p>
+      <div class="field">
+        <label for="input-model-override">Target Model ID</label>
+        <input type="text" id="input-model-override" class="input mono" placeholder="e.g. claude-sonnet-4-5" autofocus>
+      </div>
+      <div class="modal-footer">
+        <button type="submit" value="reset" class="btn btn-ghost">Reset to Default</button>
+        <button type="submit" value="cancel" class="btn btn-ghost">Cancel</button>
+        <button type="submit" value="confirm" class="btn btn-primary">Apply Override</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- MODAL: SYSTEM OVERRIDE -->
+  <dialog id="dlg-system" class="modal" closedby="any" aria-labelledby="dlg-system-title">
+    <form method="dialog" class="modal-form" id="form-system">
+      <div class="modal-header">
+        <h1 id="dlg-system-title">Override System Prompt</h1>
+        <button type="submit" value="cancel" class="btn btn-ghost btn-xs" aria-label="Close">✕</button>
+      </div>
+      <p class="modal-sub">Writes <code>system &lt;prompt&gt;</code> to <code>ctl</code>, replacing system instructions on outbound requests.</p>
+      <div class="field">
+        <label for="input-system-override">System Prompt</label>
+        <textarea id="input-system-override" class="input" rows="5" placeholder="New system instructions…" autofocus></textarea>
+      </div>
+      <div class="modal-footer">
+        <button type="submit" value="reset" class="btn btn-ghost">Reset to Default</button>
+        <button type="submit" value="cancel" class="btn btn-ghost">Cancel</button>
+        <button type="submit" value="confirm" class="btn btn-primary">Apply Override</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- MODAL: KILL CONFIRMATION -->
+  <dialog id="dlg-kill" class="modal" closedby="any" aria-labelledby="dlg-kill-title">
+    <form method="dialog" class="modal-form" id="form-kill">
+      <div class="modal-header">
+        <h1 id="dlg-kill-title">Kill Agent Session?</h1>
+        <button type="submit" value="cancel" class="btn btn-ghost btn-xs" aria-label="Close">✕</button>
+      </div>
+      <p class="modal-sub" id="dlg-kill-desc">Cancels any in-flight turn, rejects parked requests, and removes this agent from <code>~/.agt/fs</code>.</p>
+      <div class="modal-footer">
+        <button type="submit" value="cancel" class="btn btn-ghost" autofocus>Cancel</button>
+        <button type="submit" value="confirm" class="btn btn-danger">Kill Agent</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/assets/app.js" defer></script>
+</body>
+</html>

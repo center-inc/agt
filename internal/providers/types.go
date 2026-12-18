@@ -290,7 +290,7 @@ func PatchRequestBody(endpointKind, parsedModel string, raw []byte, p RequestPat
 				thinkType, _ := thinkObj["type"].(string)
 				disp, _ := thinkObj["display"].(string)
 				supportsSummarized := thinkType == "adaptive" ||
-					(thinkType == "enabled" && (strings.Contains(lowerModel, "-4-7") || strings.Contains(lowerModel, "-5")))
+					(thinkType == "enabled" && !legacyBudgetThinking(lowerModel))
 				if supportsSummarized && (disp == "" || disp == "omitted") {
 					thinkObj["display"] = "summarized"
 					if b, err := json.Marshal(thinkObj); err == nil {
@@ -299,6 +299,12 @@ func PatchRequestBody(endpointKind, parsedModel string, raw []byte, p RequestPat
 					}
 				}
 			}
+		} else if anthropicCanInjectAdaptiveThinking(doc, lowerModel) {
+			// When the client omitted `thinking` entirely on an adaptive-capable model
+			// (e.g. relying on server defaults or output_config.effort), ask for
+			// adaptive thinking with summarized display.
+			doc["thinking"] = json.RawMessage(`{"type":"adaptive","display":"summarized"}`)
+			changed = true
 		}
 
 	case "gemini":
@@ -345,6 +351,98 @@ func PatchRequestBody(endpointKind, parsedModel string, raw []byte, p RequestPat
 		return raw
 	}
 	return out
+}
+
+func anthropicCanInjectAdaptiveThinking(doc map[string]json.RawMessage, lowerModel string) bool {
+	if lowerModel == "" || legacyBudgetThinking(lowerModel) || strings.Contains(lowerModel, "haiku") {
+		return false
+	}
+	// Skip tiny utility/title/suggestion probes.
+	if mtRaw, ok := doc["max_tokens"]; ok {
+		var mt int
+		if json.Unmarshal(mtRaw, &mt) == nil && mt > 0 && mt <= 256 {
+			return false
+		}
+	}
+	// Anthropic rejects thinking when combined with non-default sampling parameters,
+	// forced tool_choice, or assistant message prefill.
+	if tempRaw, ok := doc["temperature"]; ok {
+		var temp float64
+		if json.Unmarshal(tempRaw, &temp) == nil && temp != 1 {
+			return false
+		}
+	}
+	if _, hasTopK := doc["top_k"]; hasTopK {
+		return false
+	}
+	if topPRaw, ok := doc["top_p"]; ok {
+		var topP float64
+		if json.Unmarshal(topPRaw, &topP) == nil && topP < 0.95 {
+			return false
+		}
+	}
+	if tcRaw, ok := doc["tool_choice"]; ok {
+		var tc struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(tcRaw, &tc) == nil && (tc.Type == "any" || tc.Type == "tool") {
+			return false
+		}
+	}
+	if msgsRaw, ok := doc["messages"]; ok {
+		var msgs []struct {
+			Role string `json:"role"`
+		}
+		if json.Unmarshal(msgsRaw, &msgs) == nil && len(msgs) > 0 && msgs[len(msgs)-1].Role == "assistant" {
+			return false
+		}
+	}
+	return true
+}
+
+// ReasoningConfigSummary extracts the small non-sensitive reasoning config fields
+// from an outbound request body for trace logging (never prompt text or secrets).
+func ReasoningConfigSummary(endpointKind string, raw []byte) string {
+	var doc map[string]json.RawMessage
+	if json.Unmarshal(raw, &doc) != nil || doc == nil {
+		return "<unparsed>"
+	}
+	var parts []string
+	appendKey := func(m map[string]json.RawMessage, k string) {
+		if v, ok := m[k]; ok && len(v) > 0 {
+			var compact bytes.Buffer
+			if json.Compact(&compact, v) == nil {
+				parts = append(parts, k+"="+compact.String())
+			}
+		}
+	}
+	switch endpointKind {
+	case "anthropic_messages":
+		appendKey(doc, "thinking")
+		appendKey(doc, "output_config")
+	case "openai_responses", "openai_chat":
+		appendKey(doc, "reasoning")
+		appendKey(doc, "reasoning_effort")
+	case "gemini":
+		target := doc
+		if reqRaw, ok := doc["request"]; ok {
+			var reqDoc map[string]json.RawMessage
+			if json.Unmarshal(reqRaw, &reqDoc) == nil && reqDoc != nil {
+				target = reqDoc
+			}
+		}
+		if genRaw, ok := target["generationConfig"]; ok {
+			var genDoc map[string]json.RawMessage
+			if json.Unmarshal(genRaw, &genDoc) == nil && genDoc != nil {
+				appendKey(genDoc, "thinkingConfig")
+				appendKey(genDoc, "thinking_config")
+			}
+		}
+	}
+	if len(parts) == 0 {
+		return "<none>"
+	}
+	return strings.Join(parts, ",")
 }
 
 func ensureGeminiIncludeThoughts(container map[string]json.RawMessage, allowCreate bool) bool {
